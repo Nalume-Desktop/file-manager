@@ -8,6 +8,7 @@ const browser = @import("../model/state.zig");
 const vol_mod = @import("../model/volumes.zig");
 const layout = @import("layout.zig");
 const sidebar = @import("sidebar.zig");
+const tabs_ui = @import("tabs.zig");
 const toolbar = @import("toolbar.zig");
 const listing = @import("listing.zig");
 const menus = @import("menus.zig");
@@ -40,7 +41,7 @@ pub fn render(state: *browser.State, frame: layout.Frame) ?layout.Action {
     dialogs.render(state, &action);
     renderDragBadge(state);
     handleGlobalRelease(state);
-    keyboard(state, &action);
+    keyboard(state, frame, &action);
 
     return action;
 }
@@ -58,6 +59,7 @@ fn renderContent(state: *browser.State, frame: layout.Frame, action: *?layout.Ac
     });
     defer content.deinit();
 
+    tabs_ui.render(state, action);
     toolbar.render(state, action);
     layout.renderDivider(@src(), 290);
     if (state.isTrash()) {
@@ -65,6 +67,7 @@ fn renderContent(state: *browser.State, frame: layout.Frame, action: *?layout.Ac
     }
     renderStats(state);
     listing.render(state, frame, action);
+    if (frame.op_progress.active) renderProgressBar(frame, action);
     layout.renderDivider(@src(), 295);
     renderStatus(state, frame);
 }
@@ -298,17 +301,113 @@ fn handleGlobalRelease(state: *browser.State) void {
     }
 }
 
-fn keyboard(state: *browser.State, action: *?layout.Action) void {
+fn renderProgressBar(frame: layout.Frame, action: *?layout.Action) void {
+    const p = frame.op_progress;
+    var bar = dvui.box(@src(), .{ .dir = .horizontal }, .{
+        .id_extra = 2940,
+        .expand = .horizontal,
+        .min_size_content = .{ .h = 34 },
+        .max_size_content = .height(34),
+        .padding = .{ .x = 10, .w = 10 },
+        .margin = .{ .y = 4 },
+        .background = true,
+        .color_fill = .{ .color = C.raised },
+        .corners = .all(radii.control),
+        .tag = "fm-op-progress-bar",
+        .role = .none,
+    });
+    defer bar.deinit();
+
+    var text_buf: [192]u8 = undefined;
+    const summary = std.fmt.bufPrint(&text_buf, "{s} ({d}/{d}) · {s}", .{
+        p.labelSlice(),
+        p.completed,
+        p.total,
+        p.currentSlice(),
+    }) catch p.labelSlice();
+
+    dvui.labelNoFmt(@src(), summary, .{ .ellipsize = true, .align_y = 0.5 }, .{
+        .id_extra = 2941,
+        .expand = .horizontal,
+        .gravity_y = 0.5,
+        .font = Theme.font(.caption).withWeight(.bold),
+        .color_text = .{ .color = C.text },
+    });
+
+    {
+        var track = dvui.box(@src(), .{ .dir = .horizontal }, .{
+            .id_extra = 2942,
+            .min_size_content = .{ .w = 120, .h = 6 },
+            .max_size_content = .{ .w = 120, .h = 6 },
+            .gravity_y = 0.5,
+            .margin = .{ .x = 10, .w = 10 },
+            .background = true,
+            .color_fill = .{ .color = C.track },
+            .corners = .all(3),
+            .role = .none,
+        });
+        defer track.deinit();
+        const fill_w = @max(4.0, 120.0 * p.fraction());
+        var fill = dvui.box(@src(), .{}, .{
+            .id_extra = 2943,
+            .min_size_content = .{ .w = fill_w, .h = 6 },
+            .max_size_content = .{ .w = fill_w, .h = 6 },
+            .background = true,
+            .color_fill = .{ .color = C.accent },
+            .corners = .all(3),
+            .role = .none,
+        });
+        fill.deinit();
+    }
+
+    if (Components.button(@src(), "取消", .{ .tone = .danger }, .{
+        .id_extra = 2944,
+        .gravity_y = 0.5,
+        .min_size_content = .{ .h = 24 },
+        .max_size_content = .height(24),
+        .padding = .{ .x = 8, .w = 8 },
+        .tag = "fm-op-cancel-btn",
+    })) {
+        action.* = .cancel_op;
+    }
+}
+
+fn keyboard(state: *browser.State, frame: layout.Frame, action: *?layout.Action) void {
     if (state.dialog.kind != .none or state.address_edit.active) return;
     if (dvui.focusedWidgetId() != null and state.search_open) return;
 
     for (dvui.events()) |*event| {
-        if (event.handled or event.evt != .key or event.evt.key.action != .down) continue;
+        if (event.handled) continue;
+        if (event.evt == .text and event.evt.text.action == .value) {
+            const txt = event.evt.text.action.value.txt;
+            if (txt.len > 0 and txt[0] >= 0x20) {
+                _ = state.pushTypeAhead(frame.now_ms, txt);
+                event.handled = true;
+                return;
+            }
+            continue;
+        }
+        if (event.evt != .key or event.evt.key.action != .down) continue;
         const key = event.evt.key;
         const ctrl = key.mod.control();
         const shift = key.mod.shift();
         const alt = key.mod.alt();
 
+        if (ctrl and key.code == .t) {
+            action.* = .new_tab;
+            event.handled = true;
+            return;
+        }
+        if (ctrl and key.code == .w and state.tabs.count() > 1) {
+            action.* = .{ .close_tab = state.tabs.active };
+            event.handled = true;
+            return;
+        }
+        if (ctrl and key.code == .tab and state.tabs.count() > 1) {
+            action.* = .{ .cycle_tab = if (shift) -1 else 1 };
+            event.handled = true;
+            return;
+        }
         if (ctrl and key.code == .a) {
             state.selection.selectAll(state.entries.visible.items);
             event.handled = true;

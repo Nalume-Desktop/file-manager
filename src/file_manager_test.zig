@@ -11,6 +11,7 @@ const sel_mod = @import("file_manager/model/selection.zig");
 const bm_mod = @import("file_manager/model/bookmarks.zig");
 const vol_mod = @import("file_manager/model/volumes.zig");
 const settings_mod = @import("file_manager/model/settings.zig");
+const tabs_mod = @import("file_manager/model/tabs.zig");
 const browser = @import("file_manager/model/state.zig");
 const mounts = @import("file_manager/fs/mounts.zig");
 const provider = @import("file_manager/fs/provider.zig");
@@ -28,6 +29,7 @@ test {
     _ = bm_mod;
     _ = vol_mod;
     _ = settings_mod;
+    _ = tabs_mod;
     _ = mounts;
     _ = provider;
     _ = worker_mod;
@@ -41,6 +43,7 @@ const UiHarness = struct {
     var state: browser.State = undefined;
     var icon_service: *icons.Service = undefined;
     var last_action: ?layout.Action = null;
+    var op_progress: worker_mod.OpProgress = .{};
 
     fn frame() !dvui.App.Result {
         Theme.install(.{}, true);
@@ -48,6 +51,7 @@ const UiHarness = struct {
             .icons = icon_service,
             .scale = 1,
             .now_ms = 1000,
+            .op_progress = op_progress,
         })) |act| {
             last_action = act;
         }
@@ -58,9 +62,10 @@ const UiHarness = struct {
 fn populateSampleState(gpa: std.mem.Allocator) !void {
     UiHarness.state = browser.State.init(gpa);
     UiHarness.last_action = null;
+    UiHarness.op_progress = .{};
     try UiHarness.state.home.set("/home/user");
     try UiHarness.state.location.set(loc.Location.local("/home/user/Documents"));
-    try UiHarness.state.history.push(loc.Location.local("/home/user/Documents"));
+    try UiHarness.state.history.push(std.testing.allocator, loc.Location.local("/home/user/Documents"));
 
     _ = try UiHarness.state.bookmarks.add("/home/user", "主目录", .home);
     _ = try UiHarness.state.bookmarks.add("/home/user/Documents", "文档", .documents);
@@ -186,4 +191,43 @@ test "headless UI renders Trash banner and Trash list columns" {
     _ = try dvui.testing.tagGet("fm-trash-banner");
     _ = try dvui.testing.tagGet("fm-trash-restore-all");
     _ = try dvui.testing.tagGet("fm-trash-empty-btn");
+}
+
+test "headless UI renders multi-tab strip, op progress bar, type-ahead jump, and open-with dialog" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    try populateSampleState(gpa);
+    defer UiHarness.state.deinit();
+
+    _ = try UiHarness.state.tabs.open(std.testing.allocator, loc.Location.local("/home/user/Documents"), true);
+    _ = try UiHarness.state.tabs.open(std.testing.allocator, loc.Location.local("/home/user/Downloads"), false);
+
+    // Simulate active batch progress
+    UiHarness.op_progress = .{ .active = true, .completed = 2, .total = 5 };
+    const lbl = "正在复制";
+    @memcpy(UiHarness.op_progress.label[0..lbl.len], lbl);
+    UiHarness.op_progress.label_len = lbl.len;
+
+    UiHarness.icon_service = try icons.Service.create(gpa, io, .{});
+    defer UiHarness.icon_service.destroy();
+
+    var window = try dvui.testing.init(.{ .window_size = .{ .w = 1024, .h = 720 } });
+    defer window.deinit();
+
+    try dvui.testing.settle(UiHarness.frame);
+    _ = try dvui.testing.tagGet("fm-tab-strip");
+    _ = try dvui.testing.tagGet("fm-op-progress-bar");
+    _ = try dvui.testing.tagGet("fm-pin-current-btn");
+
+    // Type-ahead 'n' selects notes.txt
+    try dvui.testing.writeText("n");
+    _ = try dvui.testing.step(UiHarness.frame);
+    try std.testing.expect(UiHarness.state.primaryEntry() != null);
+    try std.testing.expectEqualStrings("notes.txt", UiHarness.state.primaryEntry().?.name);
+
+    // Open With dialog renders cleanly
+    UiHarness.state.startOpenWithDialog(0);
+    _ = try dvui.testing.step(UiHarness.frame);
+    _ = try dvui.testing.tagGet("fm-open-with-input");
 }

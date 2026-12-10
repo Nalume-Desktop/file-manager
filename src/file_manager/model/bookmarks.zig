@@ -95,6 +95,20 @@ pub const BookmarkList = struct {
         return true;
     }
 
+    pub fn rename(self: *BookmarkList, id: u64, new_label: []const u8) !bool {
+        const trimmed = std.mem.trim(u8, new_label, " \t\r\n");
+        if (trimmed.len == 0) return error.InvalidName;
+        for (self.items.items) |*item| {
+            if (item.id == id) {
+                const duped = try self.gpa.dupe(u8, trimmed);
+                self.gpa.free(item.label);
+                item.label = duped;
+                return true;
+            }
+        }
+        return false;
+    }
+
     pub fn remove(self: *BookmarkList, id: u64) bool {
         for (self.items.items, 0..) |item, index| {
             if (item.id != id) continue;

@@ -38,7 +38,56 @@ pub fn render(state: *browser.State, action: *?layout.Action) void {
 }
 
 fn renderFavoritesSection(state: *browser.State, action: *?layout.Action) void {
-    sectionLabel(@src(), "收藏夹", 11);
+    {
+        var hdr = dvui.box(@src(), .{ .dir = .horizontal }, .{
+            .id_extra = 11,
+            .expand = .horizontal,
+            .min_size_content = .{ .h = 26 },
+            .max_size_content = .height(26),
+            .padding = .{ .x = 8, .w = 4 },
+            .margin = .{ .h = 2 },
+            .role = .none,
+        });
+        defer hdr.deinit();
+        Components.text(@src(), "收藏夹", C.muted, .{
+            .id_extra = 110,
+            .expand = .horizontal,
+            .gravity_y = 0.5,
+            .font = Theme.font(.caption).withWeight(.bold),
+        });
+        const can_pin = !state.isTrash() and !state.bookmarks.containsPath(state.location.path.slice());
+        var pin_btn: dvui.ButtonWidget = undefined;
+        pin_btn.init(@src(), .{}, .{
+            .id_extra = 111,
+            .label = .{ .text = "收藏当前目录" },
+            .min_size_content = .all(22),
+            .max_size_content = .all(22),
+            .gravity_y = 0.5,
+            .padding = .{},
+            .margin = .{},
+            .border = .{},
+            .corners = .all(6),
+            .background = false,
+            .color_fill_hover = .{ .color = if (can_pin) C.raised else C.surface },
+            .tag = "fm-pin-current-btn",
+            .role = .none,
+        });
+        defer pin_btn.deinit();
+        if (can_pin) pin_btn.processEvents();
+        pin_btn.drawBackground();
+        dvui.icon(@src(), "+", dvui.entypo.plus, .{}, .{
+            .id_extra = 112,
+            .min_size_content = .all(13),
+            .max_size_content = .all(13),
+            .gravity_x = 0.5,
+            .gravity_y = 0.5,
+            .color_text = .{ .color = if (can_pin) C.accent else C.muted.opacity(0.35) },
+            .role = .none,
+        });
+        if (can_pin and pin_btn.clicked()) {
+            action.* = .{ .add_bookmark = state.location.path };
+        }
+    }
 
     const dragging_entries = state.drag.kind == .entries;
     const dragging_bookmark = state.drag.kind == .bookmark;
@@ -133,6 +182,11 @@ fn handleBookmarkRowEvents(
             state.menu.kind = .bookmark;
             state.menu.at = .{ nat.x, nat.y };
             state.menu.bookmark_id = bm.id;
+            event.handled = true;
+            return;
+        }
+        if (mouse.action == .press and mouse.button == .middle) {
+            if (Files.Text.init(bm.path)) |p| action.* = .{ .open_in_new_tab = p } else |_| {}
             event.handled = true;
             return;
         }

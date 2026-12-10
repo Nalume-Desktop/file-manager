@@ -645,6 +645,12 @@ fn handleItemEvents(
 
         item_hit_any.* = true;
 
+        if (mouse.action == .press and mouse.button == .middle and item.kind == .directory and !state.isTrash()) {
+            if (Files.Text.init(item.path)) |p| action.* = .{ .open_in_new_tab = p } else |_| {}
+            event.handled = true;
+            return;
+        }
+
         if (mouse.action == .press and mouse.button == .left) {
             state.menu.kind = .none;
             const is_double = state.last_click_index == entry_index and

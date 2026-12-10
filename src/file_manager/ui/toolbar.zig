@@ -23,8 +23,8 @@ pub fn render(state: *browser.State, action: *?layout.Action) void {
     });
     defer bar.deinit();
 
-    const can_back = state.history.index > 0;
-    const can_forward = state.history.index + 1 < state.history.count;
+    const can_back = state.history.canBack();
+    const can_forward = state.history.canForward();
     const can_up = !state.isTrash() and !std.mem.eql(u8, state.location.path.slice(), "/");
 
     if (navButton(201, "后退", dvui.entypo.chevron_left, can_back)) action.* = .back;

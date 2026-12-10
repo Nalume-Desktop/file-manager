@@ -78,6 +78,29 @@ pub const Job = struct {
     task: Task,
 };
 
+pub const OpProgress = struct {
+    active: bool = false,
+    label: [48]u8 = @splat(0),
+    label_len: usize = 0,
+    completed: usize = 0,
+    total: usize = 0,
+    current: [128]u8 = @splat(0),
+    current_len: usize = 0,
+
+    pub fn labelSlice(self: *const OpProgress) []const u8 {
+        return self.label[0..self.label_len];
+    }
+
+    pub fn currentSlice(self: *const OpProgress) []const u8 {
+        return self.current[0..self.current_len];
+    }
+
+    pub fn fraction(self: *const OpProgress) f32 {
+        if (self.total == 0) return 0;
+        return @min(1.0, @as(f32, @floatFromInt(self.completed)) / @as(f32, @floatFromInt(self.total)));
+    }
+};
+
 pub const DirStats = struct {
     path: Text,
     total_bytes: u64 = 0,
@@ -137,6 +160,8 @@ pub const Worker = struct {
 
     browse_busy: bool = false,
     op_busy: bool = false,
+    cancel_requested: std.atomic.Value(bool) = .init(false),
+    op_progress: OpProgress = .{},
 
     browse_thread: ?std.Thread = null,
     op_thread: ?std.Thread = null,
@@ -239,6 +264,49 @@ pub const Worker = struct {
         defer self.mutex.unlock(self.io);
         if (self.completions.items.len == 0) return null;
         return self.completions.orderedRemove(0);
+    }
+
+    pub fn progress(self: *Worker) OpProgress {
+        if (!self.mutex.tryLock()) return .{};
+        defer self.mutex.unlock(self.io);
+        return self.op_progress;
+    }
+
+    pub fn cancelCurrentOp(self: *Worker) void {
+        self.cancel_requested.store(true, .release);
+    }
+
+    fn beginProgress(self: *Worker, label: []const u8, total: usize) void {
+        self.cancel_requested.store(false, .release);
+        self.mutex.lockUncancelable(self.io);
+        var p: OpProgress = .{ .active = true, .total = total };
+        const n = @min(label.len, p.label.len);
+        @memcpy(p.label[0..n], label[0..n]);
+        p.label_len = n;
+        self.op_progress = p;
+        const wake_fn = self.wake_fn;
+        const wake_ctx = self.wake_ctx;
+        self.mutex.unlock(self.io);
+        if (wake_fn) |fn_ptr| fn_ptr(wake_ctx);
+    }
+
+    fn stepProgress(self: *Worker, completed: usize, item_name: []const u8) void {
+        self.mutex.lockUncancelable(self.io);
+        self.op_progress.completed = completed;
+        const n = @min(item_name.len, self.op_progress.current.len);
+        @memcpy(self.op_progress.current[0..n], item_name[0..n]);
+        self.op_progress.current_len = n;
+        const wake_fn = self.wake_fn;
+        const wake_ctx = self.wake_ctx;
+        self.mutex.unlock(self.io);
+        if (wake_fn) |fn_ptr| fn_ptr(wake_ctx);
+    }
+
+    fn endProgress(self: *Worker) void {
+        self.mutex.lockUncancelable(self.io);
+        self.op_progress = .{};
+        self.mutex.unlock(self.io);
+        self.cancel_requested.store(false, .release);
     }
 
     pub fn busy(self: *Worker) bool {
@@ -435,12 +503,16 @@ pub const Worker = struct {
     }
 
     fn runTransferBatch(self: *Worker, sources: []const Text, dest_dir: []const u8, is_move: bool) @FieldType(Payload, "batch_report") {
+        self.beginProgress(if (is_move) "正在移动" else "正在复制", sources.len);
+        defer self.endProgress();
         var succeeded: usize = 0;
         var failed: usize = 0;
         var last_error: ?anyerror = null;
         var buf: [4096]u8 = undefined;
-        for (sources) |src| {
+        for (sources, 0..) |src, idx| {
+            if (self.cancel_requested.load(.acquire)) break;
             const base = std.fs.path.basename(src.slice());
+            self.stepProgress(idx, base);
             const dest_path = loc.joinPath(&buf, dest_dir, base) catch |err| {
                 failed += 1;
                 last_error = err;
@@ -468,10 +540,19 @@ pub const Worker = struct {
     const BatchAction = enum { trash, restore, delete_trash };
 
     fn runSimpleBatch(self: *Worker, items: []const Text, action: BatchAction) @FieldType(Payload, "batch_report") {
+        const verb: []const u8 = switch (action) {
+            .trash => "正在移到回收站",
+            .restore => "正在还原",
+            .delete_trash => "正在彻底删除",
+        };
+        self.beginProgress(verb, items.len);
+        defer self.endProgress();
         var succeeded: usize = 0;
         var failed: usize = 0;
         var last_error: ?anyerror = null;
-        for (items) |item| {
+        for (items, 0..) |item, idx| {
+            if (self.cancel_requested.load(.acquire)) break;
+            self.stepProgress(idx, std.fs.path.basename(item.slice()));
             const req: Files.Request = switch (action) {
                 .trash => .{ .trash = item },
                 .restore => .{ .restore = .{ .id = item } },
@@ -489,10 +570,14 @@ pub const Worker = struct {
     }
 
     fn runDeletePermanentBatch(self: *Worker, paths: []const Text) @FieldType(Payload, "batch_report") {
+        self.beginProgress("正在彻底删除", paths.len);
+        defer self.endProgress();
         var succeeded: usize = 0;
         var failed: usize = 0;
         var last_error: ?anyerror = null;
-        for (paths) |p| {
+        for (paths, 0..) |p, idx| {
+            if (self.cancel_requested.load(.acquire)) break;
+            self.stepProgress(idx, std.fs.path.basename(p.slice()));
             Launch.validatePath(&p, true) catch |err| {
                 failed += 1;
                 last_error = err;
@@ -606,13 +691,17 @@ pub const Worker = struct {
     }
 
     fn runDuplicateBatch(self: *Worker, paths: []const Text) @FieldType(Payload, "batch_report") {
+        self.beginProgress("正在创建副本", paths.len);
+        defer self.endProgress();
         var succeeded: usize = 0;
         var failed: usize = 0;
         var last_error: ?anyerror = null;
         var name_buf: [512]u8 = undefined;
         var dest_buf: [4096]u8 = undefined;
 
-        for (paths) |src| {
+        for (paths, 0..) |src, idx| {
+            if (self.cancel_requested.load(.acquire)) break;
+            self.stepProgress(idx, std.fs.path.basename(src.slice()));
             const src_slice = src.slice();
             const parent = std.fs.path.dirname(src_slice) orelse "/";
             const base = std.fs.path.basename(src_slice);

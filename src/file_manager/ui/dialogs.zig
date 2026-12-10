@@ -57,6 +57,8 @@ pub fn render(state: *browser.State, action: *?layout.Action) void {
         .confirm_delete => renderConfirmDialog(state, action, "彻底删除", "此操作不可恢复，确定要彻底删除所选项目吗？", "彻底删除", .danger, if (state.isTrash()) .delete_trash_selected else .delete_permanent_selected),
         .confirm_empty => renderConfirmDialog(state, action, "清空回收站", "确定要永久清空回收站中的所有项目吗？", "清空回收站", .danger, .empty_trash),
         .properties => renderPropertiesDialog(state),
+        .open_with => renderOpenWithDialog(state, action),
+        .rename_bookmark => renderRenameBookmarkDialog(state, action),
     }
 
     for (dvui.events()) |*event| {
@@ -270,4 +272,128 @@ fn propRow(id: usize, key: []const u8, val: []const u8) void {
         .font = Theme.font(.control),
         .color_text = .{ .color = C.text },
     });
+}
+
+fn renderOpenWithDialog(state: *browser.State, action: *?layout.Action) void {
+    Components.sectionTitle(@src(), "打开方式", .{ .id_extra = 1010, .margin = .{ .h = 8 } });
+    const file_name = std.fs.path.basename(state.dialog.single_path.slice());
+    Components.text(@src(), file_name, C.muted, .{
+        .id_extra = 1011,
+        .margin = .{ .h = 10 },
+        .font = Theme.font(.caption),
+    });
+
+    var entry_data: dvui.WidgetData = undefined;
+    const res = Components.textEntry(@src(), .{
+        .buffer = &state.dialog.buffer,
+        .placeholder = "输入命令或应用名（如 code、mpv、firefox）",
+    }, .{
+        .id_extra = 1012,
+        .data_out = &entry_data,
+        .expand = .horizontal,
+        .min_size_content = .{ .h = 34 },
+        .padding = .{ .x = 10, .y = 6, .w = 10, .h = 6 },
+        .margin = .{ .h = 10 },
+        .font = Theme.font(.control),
+        .label = .{ .text = "应用命令" },
+        .tag = "fm-open-with-input",
+    });
+    if (state.dialog.needs_focus) {
+        dvui.focusWidget(entry_data.id, null, null);
+        state.dialog.needs_focus = false;
+    }
+
+    // Quick-pick presets
+    {
+        var presets = dvui.flexbox(@src(), .{ .justify_content = .start }, .{
+            .id_extra = 1013,
+            .expand = .horizontal,
+            .margin = .{ .h = 12 },
+            .role = .none,
+        });
+        defer presets.deinit();
+        const apps = [_][]const u8{ "code", "gedit", "mpv", "firefox", "zathura", "gimp" };
+        for (apps, 0..) |app_cmd, idx| {
+            if (Components.button(@src(), app_cmd, .{ .tone = .neutral, .weight = .normal }, .{
+                .id_extra = 1020 + idx,
+                .min_size_content = .{ .h = 26 },
+                .padding = .{ .x = 10, .w = 10 },
+                .margin = .{ .w = 6, .h = 4 },
+            })) {
+                state.dialog.setPrefill(app_cmd);
+            }
+        }
+    }
+
+    const cmd_slice = std.mem.trim(u8, state.dialog.textSlice(), " \t\r\n");
+    const valid = cmd_slice.len > 0;
+    var submit = res.enter_pressed and valid;
+
+    var actions = dvui.box(@src(), .{ .dir = .horizontal }, .{
+        .id_extra = 1030,
+        .gravity_x = 1,
+        .role = .none,
+    });
+    defer actions.deinit();
+    if (Components.button(@src(), "取消", .{ .tone = .neutral }, .{ .id_extra = 1031, .margin = .{ .w = 8 } })) {
+        state.closeDialog();
+        return;
+    }
+    if (Components.button(@src(), "打开", .{ .tone = .primary, .enabled = valid }, .{ .id_extra = 1032 })) {
+        submit = true;
+    }
+
+    if (submit) {
+        if (Files.Text.init(cmd_slice)) |exec| {
+            action.* = .{ .open_with = .{ .path = state.dialog.single_path, .executable = exec } };
+        } else |_| {}
+        state.closeDialog();
+    }
+}
+
+fn renderRenameBookmarkDialog(state: *browser.State, action: *?layout.Action) void {
+    Components.sectionTitle(@src(), "重命名收藏", .{ .id_extra = 1040, .margin = .{ .h = 12 } });
+    var entry_data: dvui.WidgetData = undefined;
+    const res = Components.textEntry(@src(), .{
+        .buffer = &state.dialog.buffer,
+        .placeholder = "收藏夹显示名称",
+    }, .{
+        .id_extra = 1041,
+        .data_out = &entry_data,
+        .expand = .horizontal,
+        .min_size_content = .{ .h = 34 },
+        .padding = .{ .x = 10, .y = 6, .w = 10, .h = 6 },
+        .margin = .{ .h = 16 },
+        .font = Theme.font(.control),
+        .label = .{ .text = "收藏夹名称" },
+    });
+    if (state.dialog.needs_focus) {
+        dvui.focusWidget(entry_data.id, null, null);
+        state.dialog.needs_focus = false;
+    }
+
+    const trimmed = std.mem.trim(u8, state.dialog.textSlice(), " \t\r\n");
+    const valid = trimmed.len > 0;
+    var submit = res.enter_pressed and valid;
+
+    var actions = dvui.box(@src(), .{ .dir = .horizontal }, .{
+        .id_extra = 1042,
+        .gravity_x = 1,
+        .role = .none,
+    });
+    defer actions.deinit();
+    if (Components.button(@src(), "取消", .{ .tone = .neutral }, .{ .id_extra = 1043, .margin = .{ .w = 8 } })) {
+        state.closeDialog();
+        return;
+    }
+    if (Components.button(@src(), "确定", .{ .tone = .primary, .enabled = valid }, .{ .id_extra = 1044 })) {
+        submit = true;
+    }
+
+    if (submit) {
+        if (Files.Text.init(trimmed)) |lbl| {
+            action.* = .{ .rename_bookmark = .{ .id = state.dialog.bookmark_id, .label = lbl } };
+        } else |_| {}
+        state.closeDialog();
+    }
 }

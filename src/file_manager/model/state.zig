@@ -6,6 +6,7 @@ const entry_mod = @import("entry.zig");
 const sel_mod = @import("selection.zig");
 const bm_mod = @import("bookmarks.zig");
 const vol_mod = @import("volumes.zig");
+const tabs_mod = @import("tabs.zig");
 
 pub const Text = Files.Text;
 pub const Sort = Files.Sort;
@@ -18,52 +19,11 @@ pub const Bookmark = bm_mod.Bookmark;
 pub const BookmarkList = bm_mod.BookmarkList;
 pub const Volume = vol_mod.Volume;
 pub const VolumeList = vol_mod.VolumeList;
+pub const History = tabs_mod.History;
+pub const Tab = tabs_mod.Tab;
+pub const TabList = tabs_mod.TabList;
 
 pub const ViewMode = enum { grid, list };
-
-pub const History = struct {
-    pub const capacity = 64;
-    entries: [capacity]OwnedLocation = @splat(.{}),
-    count: usize = 0,
-    index: usize = 0,
-
-    pub fn current(self: *const History) ?Location {
-        if (self.count == 0) return null;
-        return self.entries[self.index].asLocation();
-    }
-
-    pub fn push(self: *History, location: Location) !void {
-        if (self.count != 0 and self.entries[self.index].asLocation().eql(location)) return;
-        const owned = try OwnedLocation.fromLocation(location);
-        if (self.count == 0) {
-            self.entries[0] = owned;
-            self.index = 0;
-            self.count = 1;
-            return;
-        }
-        if (self.count == capacity) {
-            @memmove(self.entries[0 .. capacity - 1], self.entries[1..capacity]);
-            self.count = capacity - 1;
-            if (self.index != 0) self.index -= 1;
-        }
-        const at = self.index + 1;
-        self.entries[at] = owned;
-        self.index = at;
-        self.count = at + 1;
-    }
-
-    pub fn back(self: *History) ?Location {
-        if (self.index == 0) return null;
-        self.index -= 1;
-        return self.entries[self.index].asLocation();
-    }
-
-    pub fn forward(self: *History) ?Location {
-        if (self.index + 1 >= self.count) return null;
-        self.index += 1;
-        return self.entries[self.index].asLocation();
-    }
-};
 
 pub const Clipboard = struct {
     paths: std.ArrayList(Text) = .empty,
@@ -114,6 +74,8 @@ pub const DialogKind = enum {
     confirm_delete,
     confirm_empty,
     properties,
+    open_with,
+    rename_bookmark,
 };
 
 pub const Properties = struct {
@@ -138,6 +100,7 @@ pub const Dialog = struct {
     target_ids: std.ArrayList(Text) = .empty,
     parent_path: Text = .{},
     single_path: Text = .{},
+    bookmark_id: u64 = 0,
     buffer: [512]u8 = @splat(0),
     properties: Properties = .{},
     needs_focus: bool = false,
@@ -152,6 +115,7 @@ pub const Dialog = struct {
         self.target_ids.clearRetainingCapacity();
         self.parent_path = .{};
         self.single_path = .{};
+        self.bookmark_id = 0;
         @memset(&self.buffer, 0);
         self.needs_focus = false;
     }
@@ -227,6 +191,7 @@ pub const State = struct {
     config_dir: ?[]const u8 = null,
     location: OwnedLocation = .{},
     history: History = .{},
+    tabs: TabList = .{},
     bookmarks: BookmarkList,
     volumes: VolumeList,
     entries: EntryList,
@@ -253,6 +218,9 @@ pub const State = struct {
     trash_count: ?usize = null,
     last_click_ms: u64 = 0,
     last_click_index: usize = 0,
+    type_ahead_buf: [64]u8 = @splat(0),
+    type_ahead_len: usize = 0,
+    type_ahead_ms: u64 = 0,
 
     pub fn init(gpa: std.mem.Allocator) State {
         return .{
@@ -265,6 +233,8 @@ pub const State = struct {
     }
 
     pub fn deinit(self: *State) void {
+        self.history.deinit(self.gpa);
+        self.tabs.deinit(self.gpa);
         self.bookmarks.deinit();
         self.volumes.deinit();
         self.entries.deinit();
@@ -359,6 +329,47 @@ pub const State = struct {
         self.dialog.parent_path = self.location.path;
         self.dialog.needs_focus = true;
         self.menu.kind = .none;
+    }
+
+    pub fn startOpenWithDialog(self: *State, entry_index: usize) void {
+        if (self.isTrash() or entry_index >= self.entries.items.items.len) return;
+        const item = self.entries.items.items[entry_index];
+        self.dialog.clearTargets();
+        self.dialog.kind = .open_with;
+        self.dialog.single_path = Text.init(item.path) catch return;
+        self.dialog.needs_focus = true;
+        self.menu.kind = .none;
+    }
+
+    pub fn startRenameBookmarkDialog(self: *State, bookmark_id: u64) void {
+        const bm = self.bookmarks.findById(bookmark_id) orelse return;
+        self.dialog.clearTargets();
+        self.dialog.kind = .rename_bookmark;
+        self.dialog.bookmark_id = bookmark_id;
+        self.dialog.setPrefill(bm.label);
+        self.dialog.needs_focus = true;
+        self.menu.kind = .none;
+    }
+
+    pub fn pushTypeAhead(self: *State, now_ms: u64, text: []const u8) bool {
+        if (text.len == 0) return false;
+        if (now_ms < self.type_ahead_ms or now_ms - self.type_ahead_ms > 900) {
+            self.type_ahead_len = 0;
+        }
+        self.type_ahead_ms = now_ms;
+        const room = self.type_ahead_buf.len - self.type_ahead_len;
+        const take = @min(text.len, room);
+        @memcpy(self.type_ahead_buf[self.type_ahead_len .. self.type_ahead_len + take], text[0..take]);
+        self.type_ahead_len += take;
+        const prefix = self.type_ahead_buf[0..self.type_ahead_len];
+        for (self.entries.visible.items) |idx| {
+            const name = self.entries.items.items[idx].name;
+            if (name.len >= prefix.len and std.ascii.eqlIgnoreCase(name[0..prefix.len], prefix)) {
+                self.selection.selectSingle(idx);
+                return true;
+            }
+        }
+        return false;
     }
 
     pub fn startRenameDialog(self: *State, entry_index: usize) void {

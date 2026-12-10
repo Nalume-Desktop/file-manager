@@ -161,7 +161,8 @@ const App = struct {
         }
 
         try app.state.location.set(start_loc);
-        app.state.history.push(start_loc) catch {};
+        app.state.history.push(gpa, start_loc) catch {};
+        _ = app.state.tabs.open(gpa, start_loc, true) catch {};
         app.updateWatcher();
         app.requestScan();
         app.vol_worker.requestRefresh();
@@ -185,7 +186,7 @@ const App = struct {
 
     fn loop(self: *App) !void {
         while (!self.quit and self.view.isOpen()) {
-            const busy = self.icon_service.busy() or self.fonts.busy() or self.state.loading;
+            const busy = self.icon_service.busy() or self.fonts.busy() or self.state.loading or self.worker.busy();
             const timeout = @min(if (busy) @as(i32, 16) else 120, self.view.nextRenderTimeoutMs());
             try self.manager.dispatchWithTimeout(timeout);
             if (!self.view.isOpen()) break;
@@ -228,6 +229,7 @@ const App = struct {
             .scale = iconScale(self.view.scale()),
             .now_ms = now,
             .font_message = self.fonts.status(),
+            .op_progress = self.worker.progress(),
         });
         try self.view.end();
 
@@ -369,6 +371,9 @@ const App = struct {
                 self.navigateTo(parsed, true);
             },
             .open => |idx| self.openEntry(idx),
+            .open_with => |ow| {
+                self.worker.submitOp(.{ .id = self.nextId(), .task = .{ .open_with = ow } }) catch {};
+            },
             .open_trash => self.navigateTo(loc.Location.trash(), true),
             .back => {
                 if (self.state.history.back()) |prev| self.navigateTo(prev, false);
@@ -453,6 +458,14 @@ const App = struct {
                     self.state.notify(self.nowMs(), "已添加到收藏夹");
                 } else |err| self.notifyError(err);
             },
+            .rename_bookmark => |rb| {
+                if (self.state.bookmarks.rename(rb.id, rb.label.slice())) |renamed| {
+                    if (renamed) {
+                        self.persistBookmarks();
+                        self.state.notify(self.nowMs(), "已重命名收藏");
+                    }
+                } else |err| self.notifyError(err);
+            },
             .remove_bookmark => |id| {
                 if (self.state.bookmarks.remove(id)) {
                     self.persistBookmarks();
@@ -485,12 +498,49 @@ const App = struct {
                     self.state.notify(self.nowMs(), "已复制路径");
                 }
             },
+            .new_tab => {
+                self.state.tabs.syncActive(self.gpa, &self.state.location, &self.state.history);
+                _ = self.state.tabs.open(self.gpa, self.state.currentLocation(), true) catch return;
+                self.activateCurrentTab();
+            },
+            .open_in_new_tab => |path| {
+                self.state.tabs.syncActive(self.gpa, &self.state.location, &self.state.history);
+                _ = self.state.tabs.open(self.gpa, loc.Location.local(path.slice()), true) catch return;
+                self.activateCurrentTab();
+            },
+            .switch_tab => |idx| {
+                self.state.tabs.syncActive(self.gpa, &self.state.location, &self.state.history);
+                if (self.state.tabs.switchTo(idx)) self.activateCurrentTab();
+            },
+            .close_tab => |idx| {
+                self.state.tabs.syncActive(self.gpa, &self.state.location, &self.state.history);
+                if (self.state.tabs.close(self.gpa, idx)) self.activateCurrentTab();
+            },
+            .cycle_tab => |delta| {
+                self.state.tabs.syncActive(self.gpa, &self.state.location, &self.state.history);
+                if (self.state.tabs.cycle(delta)) self.activateCurrentTab();
+            },
+            .cancel_op => {
+                self.worker.cancelCurrentOp();
+                self.state.notify(self.nowMs(), "正在取消操作...");
+            },
         }
     }
 
     fn navigateTo(self: *App, target: loc.Location, push_history: bool) void {
         self.state.location.set(target) catch return;
-        if (push_history) self.state.history.push(target) catch {};
+        if (push_history) self.state.history.push(self.gpa, target) catch {};
+        self.state.tabs.syncActive(self.gpa, &self.state.location, &self.state.history);
+        self.state.selection.clear();
+        self.state.menu.kind = .none;
+        self.updateWatcher();
+        self.requestScan();
+    }
+
+    fn activateCurrentTab(self: *App) void {
+        const tab = self.state.tabs.activeTab() orelse return;
+        self.state.location = tab.location;
+        self.state.history.copyFrom(self.gpa, &tab.history) catch {};
         self.state.selection.clear();
         self.state.menu.kind = .none;
         self.updateWatcher();

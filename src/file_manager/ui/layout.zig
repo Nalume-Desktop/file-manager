@@ -5,11 +5,13 @@ const Files = @import("file_operations");
 const icons = @import("system_icons");
 const Theme = @import("nalume_ui").theme;
 const browser = @import("../model/state.zig");
+const worker_mod = @import("../fs/worker.zig");
 
 pub const Action = union(enum) {
     navigate: Files.Text,
     navigate_input: []const u8,
     open: usize,
+    open_with: Files.OpenWith,
     open_trash,
     back,
     forward,
@@ -37,10 +39,17 @@ pub const Action = union(enum) {
     drop_to_trash,
     add_bookmark: Files.Text,
     remove_bookmark: u64,
+    rename_bookmark: struct { id: u64, label: Files.Text },
     move_bookmark: struct { id: u64, to_index: usize },
     properties: usize,
     open_terminal,
     copy_path: usize,
+    new_tab,
+    open_in_new_tab: Files.Text,
+    switch_tab: usize,
+    close_tab: usize,
+    cycle_tab: isize,
+    cancel_op,
 };
 
 pub const Frame = struct {
@@ -48,6 +57,7 @@ pub const Frame = struct {
     scale: u32,
     now_ms: u64,
     font_message: ?[]const u8 = null,
+    op_progress: worker_mod.OpProgress = .{},
 };
 
 pub const Metrics = struct {

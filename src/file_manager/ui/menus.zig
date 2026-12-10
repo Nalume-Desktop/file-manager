@@ -94,6 +94,16 @@ fn renderItemMenu(state: *browser.State, action: *?layout.Action) void {
             action.* = .{ .open = idx };
             state.menu.kind = .none;
         }
+        if (item.kind == .directory) {
+            if (Components.menuRow(@src(), "在新标签页中打开", .{ .icon = dvui.entypo.plus, .height = 36 }, .{ .id_extra = 9101 })) {
+                if (Files.Text.init(item.path)) |p| action.* = .{ .open_in_new_tab = p } else |_| {}
+                state.menu.kind = .none;
+            }
+        } else {
+            if (Components.menuRow(@src(), "打开方式...", .{ .icon = dvui.entypo.forward, .height = 36 }, .{ .id_extra = 9102 })) {
+                state.startOpenWithDialog(idx);
+            }
+        }
     }
     if (Components.menuRow(@src(), "复制", .{ .icon = dvui.entypo.copy, .height = 36 }, .{ .id_extra = 911 })) {
         action.* = .copy_selected;
@@ -187,6 +197,13 @@ fn renderBookmarkMenu(state: *browser.State, action: *?layout.Action) void {
     if (Components.menuRow(@src(), "打开", .{ .icon = dvui.entypo.folder, .height = 36 }, .{ .id_extra = 930 })) {
         if (Files.Text.init(bm.path)) |p| action.* = .{ .navigate = p } else |_| {}
         state.menu.kind = .none;
+    }
+    if (Components.menuRow(@src(), "在新标签页中打开", .{ .icon = dvui.entypo.plus, .height = 36 }, .{ .id_extra = 9301 })) {
+        if (Files.Text.init(bm.path)) |p| action.* = .{ .open_in_new_tab = p } else |_| {}
+        state.menu.kind = .none;
+    }
+    if (Components.menuRow(@src(), "重命名收藏", .{ .icon = dvui.entypo.pencil, .height = 36 }, .{ .id_extra = 9302 })) {
+        state.startRenameBookmarkDialog(bm.id);
     }
     if (Components.menuRow(@src(), "从收藏夹移除", .{ .icon = dvui.entypo.trash, .height = 36 }, .{ .id_extra = 931 })) {
         action.* = .{ .remove_bookmark = bm.id };
