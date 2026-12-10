@@ -1,4 +1,4 @@
-//! zfiler: an independent Wayland file manager.
+//! Nalume Wayland file manager.
 const std = @import("std");
 
 pub fn main(init: std.process.Init) !void {

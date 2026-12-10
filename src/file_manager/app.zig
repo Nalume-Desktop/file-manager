@@ -1,494 +1,606 @@
-//! zfiler application: the window, the frame loop, and request dispatch.
-//! The interface stays pure; every side effect crosses a command or a worker job.
+//! File manager application: Wayland window lifecycle, shared theme/font/appearance bus,
+//! async filesystem & mount workers, and action dispatch.
 const std = @import("std");
-const capacity = @import("capacity_worker.zig");
 const dvui = @import("dvui");
 const views = @import("views");
 const Files = @import("file_operations");
-const files_worker = @import("file_operations").worker;
 const icons = @import("system_icons");
-const Theme = @import("nalume_ui").theme;
-const Design = @import("nalume_ui").design;
-const Fonts = @import("nalume_ui").fonts.Fonts;
-const browser = @import("state.zig");
-const ui = @import("ui.zig");
+const ui = @import("nalume_ui");
+const Theme = ui.theme;
+const ThemeStore = ui.theme_store;
+const Fonts = ui.fonts.Fonts;
+const Subscriber = @import("appearance_bus").Subscriber;
 
-const requests = @import("requests.zig");
-const Kind = requests.Kind;
-const Job = requests.Job;
-const Pending = requests.Pending;
+const browser = @import("model/state.zig");
+const loc = @import("model/location.zig");
+const worker_mod = @import("fs/worker.zig");
+const vol_worker_mod = @import("fs/volume_worker.zig");
+const ui_root = @import("ui/root.zig");
+const layout = @import("ui/layout.zig");
+
 pub fn run(init: std.process.Init) !void {
-    var debug: std.heap.DebugAllocator(.{}) = .init;
-    defer std.debug.assert(debug.deinit() == .ok);
-    const app = try App.create(debug.allocator(), init);
+    const app = try App.create(init.gpa, init);
     defer app.destroy();
     try app.loop();
 }
+
+const Appearance = struct {
+    theme: Theme.Appearance = .{},
+    metrics: ThemeStore.Metrics = .{},
+
+    fn load(self: *Appearance, gpa: std.mem.Allocator, io: std.Io, path: []const u8, mode: enum { startup, reload }) !void {
+        const cwd = std.Io.Dir.cwd();
+        const dir = switch (mode) {
+            .startup => try cwd.createDirPathOpen(io, path, .{}),
+            .reload => try cwd.openDir(io, path, .{}),
+        };
+        defer dir.close(io);
+        if (mode == .startup) try ThemeStore.initialize(io, dir);
+        var catalog = try ThemeStore.load(gpa, io, dir);
+        defer catalog.deinit();
+        if (try catalog.resolvedAppearance(mode == .startup)) |palette| self.theme = palette;
+        self.metrics = catalog.settings.metrics;
+    }
+};
 
 const App = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
     manager: views.Manager,
+    waker: views.Waker,
     view: *views.View = undefined,
     fonts: *Fonts = undefined,
     icon_service: *icons.Service = undefined,
-    worker: *files_worker.Worker = undefined,
+    worker: *worker_mod.Worker = undefined,
+    vol_worker: *vol_worker_mod.VolumeWorker = undefined,
+    subscriber: ?*Subscriber = null,
+    appearance_path: ?[]u8 = null,
+    config_dir: ?[]u8 = null,
+    appearance: Appearance = .{},
     state: browser.State,
-    queue: requests.Queue = .{},
     listing_generation: u64 = 0,
-    pending: ?Pending = null,
     next_id: u64 = 1,
     quit: bool = false,
-    capacity_worker: *capacity.Worker = undefined,
-    disk_cache: capacity.Cache = .{},
 
     fn create(gpa: std.mem.Allocator, init: std.process.Init) !*App {
         const app = try gpa.create(App);
         errdefer gpa.destroy(app);
+
         app.* = .{
             .gpa = gpa,
             .io = init.io,
             .manager = try views.Manager.connect(gpa, init.io, null),
+            .waker = undefined,
             .state = browser.State.init(gpa),
         };
         errdefer app.manager.deinit();
         errdefer app.state.deinit();
 
-        app.fonts = try Fonts.create(gpa, init.io, init.environ_map, "zfiler");
+        app.waker = app.manager.waker();
+
+        app.appearance_path = try ui.config_paths.rootPath(gpa, init.environ_map);
+        errdefer if (app.appearance_path) |p| gpa.free(p);
+        if (app.appearance_path) |path| {
+            app.appearance.load(gpa, init.io, path, .startup) catch |err| {
+                std.log.warn("Could not load appearance: {s}", .{@errorName(err)});
+            };
+        }
+
+        app.config_dir = try ui.config_paths.appPath(gpa, init.environ_map, "file-manager");
+        errdefer if (app.config_dir) |p| gpa.free(p);
+        app.state.config_dir = app.config_dir;
+
+        app.fonts = try Fonts.createInConfigDirectory(gpa, init.io, app.config_dir);
         errdefer app.fonts.destroy();
         app.manager.font_hooks = app.fonts.hooks();
+
+        if (app.appearance_path != null) {
+            app.subscriber = Subscriber.create(gpa, init.io, .{ .context = &app.waker, .notify = wakeFromBg }) catch null;
+        }
+        errdefer if (app.subscriber) |sub| sub.destroy();
 
         app.icon_service = try icons.Service.create(gpa, init.io, .{});
         errdefer app.icon_service.destroy();
 
         const home = init.environ_map.get("HOME") orelse return error.HomeUnavailable;
-        app.capacity_worker = try capacity.Worker.create(gpa, init.io, home);
-        errdefer app.capacity_worker.destroy();
-        app.worker = try files_worker.Worker.create(gpa, init.io, .{
+        try app.state.home.set(home);
+
+        app.worker = try worker_mod.Worker.create(gpa, init.io, .{
             .home = home,
             .xdg_data_home = init.environ_map.get("XDG_DATA_HOME"),
             .locale = init.environ_map.get("LC_ALL") orelse init.environ_map.get("LANG"),
             .path = init.environ_map.get("PATH"),
             .terminal = init.environ_map.get("TERMINAL"),
-        });
-        errdefer if (app.worker.destroy()) |completion| {
-            var final = completion;
-            final.deinit();
-        };
+        }, &app.waker, wakeFromBg);
+        errdefer app.worker.destroy();
 
-        try app.state.home.set(home);
-        app.state.addPlace(.home, home);
-        const quick = [_]struct { kind: browser.PlaceKind, name: []const u8 }{
-            .{ .kind = .desktop, .name = "Desktop" },
-            .{ .kind = .documents, .name = "Documents" },
-            .{ .kind = .downloads, .name = "Downloads" },
-            .{ .kind = .pictures, .name = "Pictures" },
-            .{ .kind = .music, .name = "Music" },
-            .{ .kind = .videos, .name = "Videos" },
-        };
-        var buffer: [4096]u8 = undefined;
-        for (quick) |entry| {
-            const path = std.fmt.bufPrint(&buffer, "{s}/{s}", .{ home, entry.name }) catch continue;
-            _ = std.Io.Dir.cwd().statFile(init.io, path, .{}) catch continue;
-            app.state.addPlace(entry.kind, path);
+        app.vol_worker = try vol_worker_mod.VolumeWorker.create(gpa, init.io, &app.waker, wakeFromBg);
+        errdefer app.vol_worker.destroy();
+
+        // Load saved bookmarks or populate defaults on first run.
+        var loaded_bookmarks = false;
+        if (app.config_dir) |dir| {
+            loaded_bookmarks = app.state.bookmarks.loadFromDir(init.io, dir) catch false;
         }
-        app.state.addPlace(.trash, "trash:///");
+        if (!loaded_bookmarks) {
+            app.state.bookmarks.populateDefaults(init.io, home) catch {};
+            app.persistBookmarks();
+        }
 
         app.view = try app.manager.createWindow(.{
             .title = "文件管理器",
-            .app_id = "dev.nalume.zfiler",
-            .width = 1080,
-            .height = 720,
+            .app_id = "dev.nalume.file-manager",
+            .width = 1120,
+            .height = 740,
         });
         errdefer app.view.deinit();
 
-        try app.state.path.set(home);
-        app.state.history.push(home) catch {};
+        const start_loc = loc.Location.local(home);
+        try app.state.location.set(start_loc);
+        app.state.history.push(start_loc) catch {};
         app.requestScan();
+        app.vol_worker.triggerRefresh();
         return app;
     }
+
     fn destroy(self: *App) void {
-        // Views must go first: destroying one releases its font lease.
         if (self.manager.hasView(self.view)) self.view.deinit();
         self.manager.deinit();
+        if (self.subscriber) |sub| sub.destroy();
         self.fonts.destroy();
         self.icon_service.destroy();
-        self.capacity_worker.destroy();
-        if (self.worker.destroy()) |completion| {
-            var final = completion;
-            final.deinit();
-        }
-        self.queue.deinit(self.gpa);
+        self.vol_worker.destroy();
+        self.worker.destroy();
         self.state.deinit();
-        const gpa = self.gpa;
-        gpa.destroy(self);
+        if (self.config_dir) |p| self.gpa.free(p);
+        if (self.appearance_path) |p| self.gpa.free(p);
+        self.gpa.destroy(self);
     }
 
     fn loop(self: *App) !void {
         while (!self.quit and self.view.isOpen()) {
-            try self.manager.dispatchWithTimeout(120);
+            const busy = self.icon_service.busy() or self.fonts.busy() or self.state.loading;
+            const timeout = @min(if (busy) @as(i32, 16) else 120, self.view.nextRenderTimeoutMs());
+            try self.manager.dispatchWithTimeout(timeout);
             if (!self.view.isOpen()) break;
-            self.pumpRequests();
-            if (self.fonts.poll(self.view)) self.view.dvui_view.extra_frames_needed = @max(1, self.view.dvui_view.extra_frames_needed);
-            if (self.disk_cache.refresh(self.capacity_worker, nowMs()))
-                self.view.dvui_view.extra_frames_needed = @max(1, self.view.dvui_view.extra_frames_needed);
-            // An in-flight icon decode needs more frames even without input.
-            if (self.icon_service.busy() or self.fonts.busy()) self.view.dvui_view.extra_frames_needed = @max(1, self.view.dvui_view.extra_frames_needed);
+
+            if (self.subscriber) |sub| {
+                if (sub.takeChanged()) {
+                    if (self.appearance.load(self.gpa, self.io, self.appearance_path.?, .reload)) |_| {
+                        self.view.requestRedraw();
+                    } else |err| std.log.warn("Could not reload appearance: {s}", .{@errorName(err)});
+                }
+            }
+
+            if (self.fonts.poll()) self.view.requestRedraw();
+            if (self.pumpWorker()) self.view.requestRedraw();
+            if (self.pumpVolumes()) self.view.requestRedraw();
+
             if (self.view.renderReady()) try self.renderFrame();
         }
     }
 
     fn renderFrame(self: *App) !void {
-        const now = nowMs();
+        const now = self.nowMs();
         const icons_changed = self.icon_service.poll(now);
+
         try self.view.begin();
-        Theme.install(.{}, false);
+        Theme.setAppearance(self.appearance.theme);
+        Theme.install(self.appearance.metrics.themeConfig(), !self.appearance.metrics.animation_enabled);
         self.fonts.applyTheme();
-        const action = ui.render(&self.state, .{
+
+        const action = ui_root.render(&self.state, .{
             .icons = self.icon_service,
-            .scale = iconScale(self.view.backend.scaling.scale),
+            .scale = iconScale(self.view.scale()),
             .now_ms = now,
-            .disk = self.disk_cache.usage,
-            .allocator = self.gpa,
             .font_message = self.fonts.status(),
         });
         try self.view.end();
-        if (icons_changed) self.view.dvui_view.extra_frames_needed = @max(1, self.view.dvui_view.extra_frames_needed);
-        if (action) |value| self.apply(value);
-    }
-    /// Queue visible icons and paint immediately; polling happens once per frame.
-    fn warmIcons(self: *App) void {
-        const scale = iconScale(self.view.backend.scaling.scale);
-        const logical = ui.iconLogical(self.state.view);
-        var requested: usize = 0;
-        for (self.state.items.items) |*item| {
-            if (requested == 48) break;
-            if (!self.state.visible(item)) continue;
-            _ = self.icon_service.get(ui.iconKey(item, logical, scale));
-            requested += 1;
+
+        if (icons_changed) self.view.requestRedraw();
+        if (action) |act| {
+            self.apply(act);
+            self.view.requestRedraw();
         }
     }
 
-    fn apply(self: *App, action: ui.Action) void {
-        switch (action) {
-            .navigate => |path| self.navigate(path.slice()),
-            .open => |index| self.openIndex(index),
-            .open_trash => self.requestTrash(),
-            .back => if (self.state.history.back()) |path| self.restorePath(path),
-            .forward => if (self.state.history.forward()) |path| self.restorePath(path),
-            .up => {
-                if (self.state.mode == .trash) {
-                    self.navigate(self.state.home.slice());
-                    return;
+    fn pumpWorker(self: *App) bool {
+        var changed = false;
+        while (self.worker.takeCompletion()) |comp_val| {
+            var comp = comp_val;
+            defer comp.deinit(self.gpa);
+            changed = true;
+            self.handleCompletion(&comp);
+        }
+        return changed;
+    }
+
+    fn pumpVolumes(self: *App) bool {
+        if (self.vol_worker.takeLatest()) |list| {
+            var owned = list;
+            self.state.volumes.replaceFrom(&owned);
+            owned.deinit();
+            return true;
+        }
+        return false;
+    }
+
+    fn handleCompletion(self: *App, comp: *worker_mod.Completion) void {
+        if (comp.error_code) |err| {
+            self.state.loading = false;
+            self.notifyError(err);
+            return;
+        }
+
+        switch (comp.kind) {
+            .scan => {
+                if (comp.generation != self.listing_generation) return;
+                if (comp.payload == .listing) {
+                    self.state.applyListing(&comp.payload.listing);
+                    self.warmIcons();
                 }
-                const parent = std.fs.path.dirname(self.state.path.slice()) orelse return;
-                self.navigate(parent);
             },
-            .refresh => self.refresh(),
+            .list_trash => {
+                if (comp.payload == .trash_listing) {
+                    self.state.trash_count = comp.payload.trash_listing.entries.len;
+                    if (self.state.isTrash() and comp.generation == self.listing_generation) {
+                        self.state.applyTrashListing(&comp.payload.trash_listing);
+                        self.warmIcons();
+                    }
+                }
+            },
+            .stat => {
+                if (comp.payload == .properties) {
+                    const name = std.fs.path.basename(comp.payload.properties.entry.path.slice());
+                    self.state.applyProperties(comp.payload.properties, name);
+                }
+            },
+            .create_directory, .create_file, .rename => {
+                self.requestScan();
+            },
+            .copy_batch, .move_batch => {
+                if (comp.payload == .batch_report) {
+                    const rep = comp.payload.batch_report;
+                    if (comp.kind == .move_batch and rep.failed == 0) {
+                        if (comp.clipboard_revision) |rev| {
+                            if (rev == self.state.clipboard.revision) self.state.clipboard.clear();
+                        }
+                    }
+                    self.notifyBatch("已完成", rep.succeeded, rep.failed);
+                }
+                self.requestScan();
+                self.vol_worker.triggerRefresh();
+            },
+            .trash_batch => {
+                if (comp.payload == .batch_report) {
+                    const rep = comp.payload.batch_report;
+                    self.notifyBatch("已移到回收站", rep.succeeded, rep.failed);
+                }
+                self.requestScan();
+                self.requestTrashCount();
+            },
+            .restore_batch => {
+                if (comp.payload == .batch_report) {
+                    const rep = comp.payload.batch_report;
+                    self.notifyBatch("已还原", rep.succeeded, rep.failed);
+                }
+                self.requestScan();
+                self.requestTrashCount();
+            },
+            .delete_trash_batch, .delete_permanent_batch => {
+                if (comp.payload == .batch_report) {
+                    const rep = comp.payload.batch_report;
+                    self.notifyBatch("已彻底删除", rep.succeeded, rep.failed);
+                }
+                self.requestScan();
+                self.requestTrashCount();
+                self.vol_worker.triggerRefresh();
+            },
+            .empty_trash => {
+                self.state.trash_count = 0;
+                self.state.notify(self.nowMs(), "已清空回收站");
+                if (self.state.isTrash()) self.requestScan();
+            },
+            .open, .open_with, .open_terminal => {},
+        }
+    }
+
+    fn apply(self: *App, act: layout.Action) void {
+        switch (act) {
+            .navigate => |path| self.navigateTo(loc.Location.local(path.slice()), true),
+            .navigate_input => |raw| {
+                const parsed = loc.parseUserInput(raw, self.state.home.slice(), self.state.location.path.slice()) catch |err| {
+                    self.notifyError(err);
+                    return;
+                };
+                self.state.address_edit.cancel();
+                self.navigateTo(parsed, true);
+            },
+            .open => |idx| self.openEntry(idx),
+            .open_trash => self.navigateTo(loc.Location.trash(), true),
+            .back => {
+                if (self.state.history.back()) |prev| self.navigateTo(prev, false);
+            },
+            .forward => {
+                if (self.state.history.forward()) |next| self.navigateTo(next, false);
+            },
+            .up => {
+                if (self.state.isTrash()) return;
+                const parent = std.fs.path.dirname(self.state.location.path.slice()) orelse "/";
+                self.navigateTo(loc.Location.local(parent), true);
+            },
+            .refresh => {
+                self.requestScan();
+                self.vol_worker.triggerRefresh();
+            },
             .set_sort => |sort| {
                 self.state.sort = sort;
-                self.state.menu_mode = .none;
-                if (self.state.mode == .trash) self.state.sortTrash() else self.requestScan();
+                self.state.reconcileVisibility();
+            },
+            .toggle_descending => {
+                self.state.descending = !self.state.descending;
+                self.state.reconcileVisibility();
             },
             .toggle_hidden => {
                 self.state.show_hidden = !self.state.show_hidden;
-                self.state.menu_mode = .none;
                 self.state.reconcileVisibility();
-                if (self.state.mode == .browse) self.requestScan();
             },
-            .confirmed => |request| {
-                self.state.menu_mode = .none;
-                switch (request) {
-                    .create_directory => |value| {
-                        const name = value.name.slice();
-                        if (name.len == 0 or std.mem.indexOfScalar(u8, name, '/') != null) {
-                            self.state.notify(nowMs(), "名称无效");
-                            return;
-                        }
-                        self.submit(request, .mutate, "已新建文件夹");
-                    },
-                    .rename => |value| {
-                        if (value.name.len == 0) return;
-                        self.submit(request, .mutate, "已重命名");
-                    },
-                    .trash => self.submit(request, .mutate, "已移到回收站"),
-                    .delete_trash => self.submit(request, .delete_trash, "已彻底删除"),
-                    .empty_trash => self.submit(request, .empty_trash, "已清空回收站"),
-                    else => {},
+            .create_directory => |req| {
+                _ = self.worker.enqueueOp(self.nextId(), 0, null, .{ .create_directory = req }) catch {};
+            },
+            .create_file => |req| {
+                _ = self.worker.enqueueOp(self.nextId(), 0, null, .{ .create_file = req }) catch {};
+            },
+            .rename => |req| {
+                _ = self.worker.enqueueOp(self.nextId(), 0, null, .{ .rename = req }) catch {};
+            },
+            .trash_selected => self.enqueueSelectedPaths(.trash_batch),
+            .delete_permanent_selected => self.enqueueSelectedPaths(.delete_permanent_batch),
+            .restore_selected => self.enqueueSelectedTrashIds(.restore_batch),
+            .delete_trash_selected => self.enqueueSelectedTrashIds(.delete_trash_batch),
+            .empty_trash => {
+                _ = self.worker.enqueueOp(self.nextId(), 0, null, .{ .empty_trash = {} }) catch {};
+            },
+            .copy_selected => {
+                const count = self.state.stashSelection(false);
+                if (count > 0) {
+                    var buf: [48]u8 = undefined;
+                    const msg = std.fmt.bufPrint(&buf, "已复制 {d} 个项目", .{count}) catch "";
+                    self.state.notify(self.nowMs(), msg);
                 }
             },
-            .restore => |index| self.restoreIndex(index),
-            .empty_trash => self.submit(.{ .empty_trash = .{ .confirmed = true } }, .empty_trash, "已清空回收站"),
-            .properties => |index| self.properties(index),
-            .copy => |index| self.stash(index, false),
-            .cut => |index| self.stash(index, true),
-            .paste => self.paste(),
-            .close_menu => self.state.menu_mode = .none,
+            .cut_selected => {
+                const count = self.state.stashSelection(true);
+                if (count > 0) {
+                    var buf: [48]u8 = undefined;
+                    const msg = std.fmt.bufPrint(&buf, "已剪切 {d} 个项目", .{count}) catch "";
+                    self.state.notify(self.nowMs(), msg);
+                }
+            },
+            .paste => self.pasteClipboard(),
+            .drop_to_folder => |dest| self.dropSelectionToFolder(dest),
+            .drop_to_trash => self.enqueueSelectedPaths(.trash_batch),
+            .add_bookmark => |path| {
+                const label = std.fs.path.basename(path.slice());
+                const final_label = if (label.len == 0) "/" else label;
+                if (self.state.bookmarks.add(path.slice(), final_label, .folder)) |_| {
+                    self.persistBookmarks();
+                    self.state.notify(self.nowMs(), "已添加到收藏夹");
+                } else |err| self.notifyError(err);
+            },
+            .remove_bookmark => |id| {
+                if (self.state.bookmarks.remove(id)) {
+                    self.persistBookmarks();
+                    self.state.notify(self.nowMs(), "已从收藏夹移除");
+                }
+            },
+            .move_bookmark => |mv| {
+                if (self.state.bookmarks.move(mv.id, mv.to_index)) {
+                    self.persistBookmarks();
+                }
+            },
+            .properties => |idx| {
+                if (idx < self.state.entries.items.items.len) {
+                    const p = Files.Text.init(self.state.entries.items.items[idx].path) catch return;
+                    _ = self.worker.enqueueBrowse(self.nextId(), self.listing_generation, .{ .stat = p }) catch {};
+                }
+            },
+            .open_terminal => {
+                if (!self.state.isTrash()) {
+                    _ = self.worker.enqueueOp(self.nextId(), 0, null, .{ .open_terminal = self.state.location.path }) catch {};
+                }
+            },
+            .copy_path => |idx| {
+                if (idx < self.state.entries.items.items.len) {
+                    dvui.clipboardTextSet(self.state.entries.items.items[idx].path) catch {};
+                    self.state.notify(self.nowMs(), "已复制路径");
+                }
+            },
         }
     }
 
-    fn setPath(self: *App, path: []const u8) !void {
-        if (path.len >= 4096) return error.PathTooLong;
-        var copy: [4096]u8 = undefined;
-        @memcpy(copy[0..path.len], path);
-        try self.state.path.set(copy[0..path.len]);
-        self.state.mode = .browse;
-        self.state.setQuery("");
-        self.state.selected = null;
-        self.state.items.clearRetainingCapacity();
-        self.state.menu_mode = .none;
+    fn navigateTo(self: *App, target: loc.Location, push_history: bool) void {
+        self.state.location.set(target) catch return;
+        if (push_history) self.state.history.push(target) catch {};
+        self.state.selection.clear();
+        self.state.menu.kind = .none;
+        self.requestScan();
     }
 
-    fn navigate(self: *App, path: []const u8) void {
-        if (self.state.mode == .browse and std.mem.eql(u8, path, self.state.path.slice())) {
-            self.requestScan();
-            return;
+    fn openEntry(self: *App, idx: usize) void {
+        if (idx >= self.state.entries.items.items.len) return;
+        const item = self.state.entries.items.items[idx];
+        if (self.state.isTrash()) return;
+        if (item.kind == .directory) {
+            self.navigateTo(loc.Location.local(item.path), true);
+        } else {
+            const p = Files.Text.init(item.path) catch return;
+            _ = self.worker.enqueueOp(self.nextId(), 0, null, .{ .open = p }) catch {};
         }
-        self.setPath(path) catch {
-            self.state.notify(nowMs(), "路径过长");
-            return;
+    }
+
+    fn pasteClipboard(self: *App) void {
+        if (self.state.isTrash() or self.state.clipboard.paths.items.len == 0) return;
+        const sources = self.gpa.dupe(Files.Text, self.state.clipboard.paths.items) catch return;
+        const transfer: worker_mod.BatchTransfer = .{
+            .sources = sources,
+            .dest_dir = self.state.location.path,
+            .cut = self.state.clipboard.cut,
         };
-        self.state.history.push(path) catch {};
-        self.requestScan();
+        const task: worker_mod.Task = if (self.state.clipboard.cut)
+            .{ .move_batch = transfer }
+        else
+            .{ .copy_batch = transfer };
+        _ = self.worker.enqueueOp(self.nextId(), 0, self.state.clipboard.revision, task) catch {
+            self.gpa.free(sources);
+        };
     }
 
-    fn restorePath(self: *App, path: []const u8) void {
-        self.setPath(path) catch return;
-        self.requestScan();
+    fn dropSelectionToFolder(self: *App, dest: Files.Text) void {
+        const indices = self.state.selection.ordered(self.gpa, self.state.entries.visible.items) catch return;
+        defer self.gpa.free(indices);
+        if (indices.len == 0) return;
+
+        var list: std.ArrayList(Files.Text) = .empty;
+        for (indices) |idx| {
+            const path = self.state.entries.items.items[idx].path;
+            if (std.mem.eql(u8, path, dest.slice())) continue;
+            const t = Files.Text.init(path) catch continue;
+            list.append(self.gpa, t) catch break;
+        }
+        const sources = list.toOwnedSlice(self.gpa) catch return;
+        if (sources.len == 0) {
+            self.gpa.free(sources);
+            return;
+        }
+        _ = self.worker.enqueueOp(self.nextId(), 0, null, .{
+            .move_batch = .{ .sources = sources, .dest_dir = dest, .cut = true },
+        }) catch {
+            self.gpa.free(sources);
+        };
+    }
+
+    fn enqueueSelectedPaths(self: *App, comptime kind: enum { trash_batch, delete_permanent_batch }) void {
+        const indices = self.state.selection.ordered(self.gpa, self.state.entries.visible.items) catch return;
+        defer self.gpa.free(indices);
+        if (indices.len == 0) return;
+
+        var list: std.ArrayList(Files.Text) = .empty;
+        for (indices) |idx| {
+            const t = Files.Text.init(self.state.entries.items.items[idx].path) catch continue;
+            list.append(self.gpa, t) catch break;
+        }
+        const paths = list.toOwnedSlice(self.gpa) catch return;
+        if (paths.len == 0) {
+            self.gpa.free(paths);
+            return;
+        }
+        const task: worker_mod.Task = switch (kind) {
+            .trash_batch => .{ .trash_batch = .{ .paths = paths } },
+            .delete_permanent_batch => .{ .delete_permanent_batch = .{ .paths = paths } },
+        };
+        _ = self.worker.enqueueOp(self.nextId(), 0, null, task) catch {
+            self.gpa.free(paths);
+        };
+    }
+
+    fn enqueueSelectedTrashIds(self: *App, comptime kind: enum { restore_batch, delete_trash_batch }) void {
+        const indices = self.state.selection.ordered(self.gpa, self.state.entries.visible.items) catch return;
+        defer self.gpa.free(indices);
+        if (indices.len == 0) return;
+
+        var list: std.ArrayList(Files.Text) = .empty;
+        for (indices) |idx| {
+            const t = Files.Text.init(self.state.entries.items.items[idx].trash_id) catch continue;
+            list.append(self.gpa, t) catch break;
+        }
+        const ids = list.toOwnedSlice(self.gpa) catch return;
+        if (ids.len == 0) {
+            self.gpa.free(ids);
+            return;
+        }
+        const task: worker_mod.Task = switch (kind) {
+            .restore_batch => .{ .restore_batch = .{ .paths = ids } },
+            .delete_trash_batch => .{ .delete_trash_batch = .{ .paths = ids } },
+        };
+        _ = self.worker.enqueueOp(self.nextId(), 0, null, task) catch {
+            self.gpa.free(ids);
+        };
     }
 
     fn requestScan(self: *App) void {
-        if (self.state.mode != .browse) return;
         self.listing_generation +%= 1;
         self.state.loading = true;
-        self.submitJob(.{ .request = .{ .scan = .{
-            .path = self.state.path,
-            .show_hidden = self.state.show_hidden,
-            .sort = self.state.sort,
-            .descending = self.state.descending,
-        } }, .kind = .scan, .listing_generation = self.listing_generation });
-    }
-
-    fn requestTrash(self: *App) void {
-        if (self.state.mode != .trash) {
-            self.state.items.clearRetainingCapacity();
-            self.state.setQuery("");
+        if (self.state.isTrash()) {
+            _ = self.worker.enqueueBrowse(self.nextId(), self.listing_generation, .{ .list_trash = {} }) catch {};
+        } else {
+            _ = self.worker.enqueueBrowse(self.nextId(), self.listing_generation, .{
+                .scan = .{
+                    .path = self.state.location.path,
+                    .sort = self.state.sort,
+                    .descending = self.state.descending,
+                    .show_hidden = true,
+                },
+            }) catch {};
+            if (self.state.trash_count == null) self.requestTrashCount();
         }
-        self.state.mode = .trash;
-        self.listing_generation +%= 1;
-        self.state.loading = true;
-        self.state.selected = null;
-        self.state.menu_mode = .none;
-        self.submitJob(.{ .request = .{ .list_trash = {} }, .kind = .trash_list, .listing_generation = self.listing_generation });
     }
 
-    fn refresh(self: *App) void {
-        if (self.state.mode == .trash) self.requestTrash() else self.requestScan();
+    fn requestTrashCount(self: *App) void {
+        _ = self.worker.enqueueBrowse(self.nextId(), self.listing_generation, .{ .list_trash = {} }) catch {};
     }
 
-    fn openIndex(self: *App, index: usize) void {
-        if (!self.state.actionable(index)) return;
-        const item = self.state.items.items[index];
-        if (self.state.mode == .trash) {
-            self.restoreIndex(index);
-            return;
+    fn warmIcons(self: *App) void {
+        const logical = layout.iconLogical(self.state.view_mode);
+        const scale = iconScale(self.view.scale());
+        const limit = @min(self.state.entries.visible.items.len, 64);
+        for (self.state.entries.visible.items[0..limit]) |idx| {
+            const entry = &self.state.entries.items.items[idx];
+            _ = self.icon_service.request(layout.iconKey(entry, logical, scale)) catch {};
         }
-        if (item.kind == .directory) {
-            self.navigate(item.path.slice());
-            return;
-        }
-        self.submit(.{ .open = item.path }, .open, "");
     }
 
-    fn stash(self: *App, index: usize, cut: bool) void {
-        if (!self.state.stash(index, cut)) return;
-        self.state.menu_mode = .none;
-        self.state.notify(nowMs(), if (cut) "已剪切" else "已复制");
-    }
-
-    fn paste(self: *App) void {
-        const clip = self.state.clipboard orelse {
-            self.state.notify(nowMs(), "剪贴板为空");
-            return;
+    fn persistBookmarks(self: *App) void {
+        const dir = self.config_dir orelse return;
+        self.state.bookmarks.saveToDir(self.io, dir) catch |err| {
+            std.log.warn("Failed to save bookmarks: {s}", .{@errorName(err)});
         };
-        if (self.state.mode != .browse) {
-            self.state.notify(nowMs(), "回收站中不能粘贴");
-            return;
-        }
-        var buffer: [4096]u8 = undefined;
-        const base = std.fs.path.basename(clip.path.slice());
-        const destination = std.fmt.bufPrint(&buffer, "{s}/{s}", .{ self.state.path.slice(), base }) catch {
-            self.state.notify(nowMs(), "路径过长");
-            return;
-        };
-        const target = Files.Text.init(destination) catch {
-            self.state.notify(nowMs(), "路径过长");
-            return;
-        };
-        const request: Files.Request = if (clip.cut)
-            .{ .move = .{ .source = clip.path, .destination = target } }
+    }
+
+    fn notifyBatch(self: *App, verb: []const u8, succeeded: usize, failed: usize) void {
+        var buf: [96]u8 = undefined;
+        const msg = if (failed == 0)
+            std.fmt.bufPrint(&buf, "{s} {d} 项", .{ verb, succeeded }) catch ""
         else
-            .{ .copy = .{ .source = clip.path, .destination = target } };
-        self.submitJob(.{ .request = request, .kind = .mutate, .note = if (clip.cut) "已移动" else "已复制", .paste_revision = clip.revision });
+            std.fmt.bufPrint(&buf, "{s} {d} 项，失败 {d} 项", .{ verb, succeeded, failed }) catch "";
+        self.state.notify(self.nowMs(), msg);
     }
 
-    fn restoreIndex(self: *App, index: usize) void {
-        if (!self.state.actionable(index)) return;
-        self.state.menu_mode = .none;
-        self.submit(.{ .restore = .{ .id = self.state.items.items[index].trash_id } }, .restore, "已还原");
+    fn notifyError(self: *App, err: anyerror) void {
+        var buf: [96]u8 = undefined;
+        const msg = std.fmt.bufPrint(&buf, "操作失败: {s}", .{@errorName(err)}) catch "操作失败";
+        self.state.notify(self.nowMs(), msg);
     }
 
-    fn properties(self: *App, index: usize) void {
-        if (!self.state.actionable(index)) return;
-        self.state.menu_mode = .none;
-        if (self.state.mode == .trash) {
-            self.state.notify(nowMs(), "回收站项目暂不支持属性");
-            return;
-        }
-        self.submit(.{ .stat = self.state.items.items[index].path }, .stat, "");
-    }
-
-    fn submit(self: *App, request: Files.Request, kind: Kind, note: []const u8) void {
-        self.submitJob(.{ .request = request, .kind = kind, .note = note });
-    }
-    fn submitJob(self: *App, job: Job) void {
-        if (self.pending != null or self.queue.peek() != null) {
-            self.enqueue(job);
-            return;
-        }
-        self.worker.submit(self.next_id, job.request) catch |err| {
-            if (err == error.Busy) self.enqueue(job) else self.submissionFailed(job);
-            return;
-        };
-        self.pending = .{ .id = self.next_id, .job = job };
+    fn nextId(self: *App) u64 {
+        const id = self.next_id;
         self.next_id +%= 1;
+        return id;
     }
-    fn enqueue(self: *App, job: Job) void {
-        self.queue.enqueue(self.gpa, job) catch {
-            self.state.notify(nowMs(), "操作过多，请稍后重试");
-        };
-    }
-    fn submissionFailed(self: *App, job: Job) void {
-        if (job.isListing()) {
-            if (!job.matchesListing(&self.state, self.listing_generation)) return;
-            self.state.loading = false;
-        }
-        self.state.notify(nowMs(), "文件服务不可用");
-    }
-    fn pumpRequests(self: *App) void {
-        while (self.worker.takeCompletion()) |completion_value| {
-            var completion = completion_value;
-            defer completion.deinit();
-            const pending = self.pending orelse continue;
-            if (completion.id != pending.id) continue;
-            self.pending = null;
-            self.applyCompletion(pending, &completion);
-        }
-        if (self.pending != null) return;
-        const job = self.queue.peek() orelse return;
-        self.worker.submit(self.next_id, job.request) catch |err| {
-            if (err != error.Busy) {
-                self.queue.pop();
-                self.submissionFailed(job);
-            }
-            return;
-        };
-        self.queue.pop();
-        self.pending = .{ .id = self.next_id, .job = job };
-        self.next_id +%= 1;
-    }
-    fn applyCompletion(self: *App, pending: Pending, completion: *files_worker.Completion) void {
-        const job = pending.job;
-        // Old successes and failures cannot alter a newer mode, sort or location.
-        if (job.isListing() and !job.matchesListing(&self.state, self.listing_generation)) return;
-        const now = nowMs();
-        if ((completion.error_kind orelse if (completion.error_code) |code| Files.classify(code) else null)) |kind| {
-            if (job.isListing()) self.state.loading = false;
-            self.state.notify(now, errorMessage(kind));
-            return;
-        }
-        const result = completion.result orelse return;
-        switch (result) {
-            .listing => |listing| {
-                if (job.kind != .scan) return;
-                self.state.applyListing(&listing);
-                self.warmIcons();
-            },
-            .trash_listing => |listing| {
-                if (job.kind != .trash_list) return;
-                self.state.applyTrashListing(&listing);
-                self.warmIcons();
-            },
-            .properties => |props| {
-                if (self.state.dialog.kind != .none) return;
-                self.state.applyProperties(props, std.fs.path.basename(props.entry.path.slice()));
-            },
-            .empty_report => |report| {
-                var buffer: [160]u8 = undefined;
-                const message = if (report.failed != 0)
-                    std.fmt.bufPrint(&buffer, "已删除 {d} 项，{d} 项失败：{s}", .{ report.deleted, report.failed, if (report.last_error) |err| errorMessage(Files.classify(err)) else "操作失败" }) catch "部分项目删除失败"
-                else
-                    std.fmt.bufPrint(&buffer, "已清空回收站：{d} 项", .{report.deleted}) catch "已清空回收站";
-                self.state.notify(now, message);
-                self.refresh();
-            },
-            .trashed => {
-                if (job.note.len != 0) self.state.notify(now, job.note);
-                self.refresh();
-            },
-            .restored_cleanup_failed => {
-                self.state.notify(now, "已还原，但回收站记录清理失败");
-                self.refresh();
-            },
-            .done => switch (job.kind) {
-                .open, .stat => {},
-                .mutate => {
-                    self.state.completePaste(job.request, job.paste_revision);
-                    if (job.note.len != 0) self.state.notify(now, job.note);
-                    self.refresh();
-                },
-                .restore, .delete_trash, .empty_trash => {
-                    if (job.note.len != 0) self.state.notify(now, job.note);
-                    self.refresh();
-                },
-                else => self.refresh(),
-            },
-        }
+
+    fn nowMs(self: *App) u64 {
+        const ns = std.Io.Clock.awake.now(self.io).nanoseconds;
+        return @intCast(@max(0, @divTrunc(ns, std.time.ns_per_ms)));
     }
 };
 
-fn nowMs() u64 {
-    var time: std.c.timespec = undefined;
-    if (std.c.clock_gettime(.MONOTONIC, &time) != 0) return 0;
-    return @as(u64, @intCast(time.sec)) * 1000 + @as(u64, @intCast(time.nsec)) / std.time.ns_per_ms;
+fn iconScale(scale: f32) u32 {
+    const rounded = @round(@max(1.0, scale));
+    return @intFromFloat(rounded);
 }
 
-fn iconScale(raw: f32) u32 {
-    const rounded = @round(raw);
-    if (!(rounded > 0)) return 1;
-    return @intFromFloat(@min(rounded, 8));
-}
-
-fn errorMessage(kind: Files.ErrorKind) []const u8 {
-    return switch (kind) {
-        .invalid_path => "路径无效",
-        .invalid_utf8 => "文件名编码无效",
-        .path_too_long => "路径过长",
-        .not_found => "文件或目录不存在",
-        .permission_denied => "没有访问权限",
-        .not_directory => "不是文件夹",
-        .name_conflict => "同名文件已存在",
-        .cross_device_unsupported => "不支持跨设备操作",
-        .unsupported => "不支持此操作",
-        .invalid_desktop_entry => "桌面启动项无效",
-        .launcher_unavailable => "无法启动程序",
-        .terminal_unavailable => "找不到终端",
-        .confirmation_required => "需要确认",
-        .invalid_trash_info => "回收站记录已损坏",
-        .trash_unavailable => "回收站不可用",
-        .resource_limit => "资源不足",
-        .no_space => "磁盘空间不足",
-        .busy => "文件忙，请稍后重试",
-        .io_failure => "操作失败",
-    };
+fn wakeFromBg(ctx: ?*anyopaque) void {
+    const ptr = ctx orelse return;
+    const waker: *const views.Waker = @ptrCast(@alignCast(ptr));
+    waker.wake();
 }

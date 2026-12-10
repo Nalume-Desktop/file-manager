@@ -1,0 +1,344 @@
+//! Top-level file manager UI composition, status/stats bars, floating drag badge, and keyboard shortcuts.
+const std = @import("std");
+const dvui = @import("dvui");
+const Files = @import("file_operations");
+const Theme = @import("nalume_ui").theme;
+const Components = @import("nalume_ui").components;
+const browser = @import("../model/state.zig");
+const vol_mod = @import("../model/volumes.zig");
+const layout = @import("layout.zig");
+const sidebar = @import("sidebar.zig");
+const toolbar = @import("toolbar.zig");
+const listing = @import("listing.zig");
+const menus = @import("menus.zig");
+const dialogs = @import("dialogs.zig");
+
+const C = &Theme.colors;
+const radii = &Theme.radii;
+
+pub fn render(state: *browser.State, frame: layout.Frame) ?layout.Action {
+    state.reconcileVisibility();
+    var action: ?layout.Action = null;
+
+    {
+        var root = dvui.box(@src(), .{ .dir = .horizontal }, .{
+            .id_extra = 1,
+            .expand = .both,
+            .padding = .all(layout.Metrics.window_padding),
+            .margin = .{},
+            .background = true,
+            .color_fill = .{ .color = C.background },
+            .role = .none,
+        });
+        defer root.deinit();
+
+        sidebar.render(state, &action);
+        renderContent(state, frame, &action);
+    }
+
+    menus.render(state, &action);
+    dialogs.render(state, &action);
+    renderDragBadge(state);
+    handleGlobalRelease(state);
+    keyboard(state, &action);
+
+    return action;
+}
+
+fn renderContent(state: *browser.State, frame: layout.Frame, action: *?layout.Action) void {
+    var content = dvui.box(@src(), .{ .dir = .vertical }, .{
+        .id_extra = 150,
+        .expand = .both,
+        .padding = .all(layout.Metrics.content_padding),
+        .margin = .{},
+        .background = true,
+        .color_fill = .{ .color = C.surface },
+        .corners = .all(radii.surface),
+        .role = .none,
+    });
+    defer content.deinit();
+
+    toolbar.render(state, action);
+    layout.renderDivider(@src(), 290);
+    renderStats(state);
+    listing.render(state, frame, action);
+    layout.renderDivider(@src(), 295);
+    renderStatus(state, frame);
+}
+
+fn renderStats(state: *browser.State) void {
+    var row = dvui.box(@src(), .{ .dir = .horizontal }, .{
+        .id_extra = 291,
+        .expand = .horizontal,
+        .min_size_content = .{ .h = layout.Metrics.stats_height },
+        .max_size_content = .height(layout.Metrics.stats_height),
+        .padding = .{ .x = 4, .w = 4 },
+        .margin = .{ .h = 4 },
+        .role = .none,
+    });
+    defer row.deinit();
+
+    var left_buf: [128]u8 = undefined;
+    const sel_count = state.selection.count();
+    const total = state.visibleCount();
+    const left_text = if (sel_count > 0)
+        std.fmt.bufPrint(&left_buf, "{d} 个项目 · 已选中 {d} 项", .{ total, sel_count }) catch ""
+    else
+        std.fmt.bufPrint(&left_buf, "{d} 个项目", .{total}) catch "";
+
+    Components.text(@src(), left_text, C.muted, .{
+        .id_extra = 292,
+        .expand = .horizontal,
+        .gravity_y = 0.5,
+        .font = Theme.font(.caption),
+    });
+
+    if (state.clipboard.paths.items.len > 0) {
+        var cbuf: [64]u8 = undefined;
+        const clip_msg = std.fmt.bufPrint(&cbuf, "{s} {d} 项待粘贴", .{
+            if (state.clipboard.cut) "已剪切" else "已复制",
+            state.clipboard.paths.items.len,
+        }) catch "";
+        Components.text(@src(), clip_msg, C.accent, .{
+            .id_extra = 293,
+            .gravity_y = 0.5,
+            .margin = .{ .w = 10 },
+            .font = Theme.font(.caption),
+        });
+    }
+
+    if (state.loading) {
+        Components.text(@src(), "刷新中...", C.accent, .{
+            .id_extra = 294,
+            .gravity_y = 0.5,
+            .font = Theme.font(.caption),
+        });
+    }
+}
+
+fn renderStatus(state: *browser.State, frame: layout.Frame) void {
+    var row = dvui.box(@src(), .{ .dir = .horizontal }, .{
+        .id_extra = 296,
+        .expand = .horizontal,
+        .min_size_content = .{ .h = layout.Metrics.status_height },
+        .max_size_content = .height(layout.Metrics.status_height),
+        .padding = .{ .x = 4, .w = 4 },
+        .margin = .{},
+        .role = .none,
+    });
+    defer row.deinit();
+
+    const toast = state.toastText(frame.now_ms);
+    if (toast.len > 0) {
+        Components.text(@src(), toast, C.accent, .{
+            .id_extra = 297,
+            .expand = .horizontal,
+            .gravity_y = 0.5,
+            .font = Theme.font(.caption).withWeight(.bold),
+        });
+    } else if (frame.font_message) |msg| {
+        Components.text(@src(), msg, C.muted, .{
+            .id_extra = 297,
+            .expand = .horizontal,
+            .gravity_y = 0.5,
+            .font = Theme.font(.caption),
+        });
+    } else if (!state.isTrash()) {
+        if (state.volumes.findForPath(state.location.path.slice())) |vol| {
+            var vbuf: [96]u8 = undefined;
+            var fbuf: [32]u8 = undefined;
+            var tbuf: [32]u8 = undefined;
+            const free_str = vol_mod.formatCapacity(vol.free, &fbuf);
+            const total_str = vol_mod.formatCapacity(vol.total, &tbuf);
+            const info = std.fmt.bufPrint(&vbuf, "{s} · 可用 {s} / 共 {s}", .{ vol.label, free_str, total_str }) catch "";
+            Components.text(@src(), info, C.muted, .{
+                .id_extra = 297,
+                .expand = .horizontal,
+                .gravity_y = 0.5,
+                .font = Theme.font(.caption),
+            });
+        } else {
+            Components.text(@src(), state.location.path.slice(), C.muted, .{
+                .id_extra = 297,
+                .expand = .horizontal,
+                .gravity_y = 0.5,
+                .font = Theme.font(.caption),
+            });
+        }
+    } else {
+        Components.text(@src(), "回收站 · 可还原或彻底删除项目", C.muted, .{
+            .id_extra = 297,
+            .expand = .horizontal,
+            .gravity_y = 0.5,
+            .font = Theme.font(.caption),
+        });
+    }
+
+    if (!state.isTrash() and state.show_hidden) {
+        Components.text(@src(), "显示隐藏文件", C.muted, .{
+            .id_extra = 298,
+            .gravity_y = 0.5,
+            .font = Theme.font(.caption),
+        });
+    }
+}
+
+fn renderDragBadge(state: *browser.State) void {
+    if (state.drag.kind == .none) return;
+    const nat = dvui.currentWindow().mouse_pt.toNatural();
+    var rect: dvui.Rect = .{ .x = nat.x + 14, .y = nat.y + 14, .w = 180, .h = 30 };
+    var float = dvui.floatingWindow(@src(), .{
+        .rect = &rect,
+        .resize = .none,
+        .window_avoid = .none,
+        .stay_above_parent_window = true,
+    }, .{
+        .id_extra = 1090,
+        .background = true,
+        .color_fill = .{ .color = C.surface },
+        .border = .all(1),
+        .color_border = .{ .color = C.accent },
+        .corners = .all(radii.control),
+        .padding = .{ .x = 10, .y = 5, .w = 10, .h = 5 },
+        .margin = .{},
+    });
+    defer float.deinit();
+    Components.text(@src(), state.drag.label.slice(), C.text, .{
+        .id_extra = 1091,
+        .gravity_y = 0.5,
+        .font = Theme.font(.caption).withWeight(.bold),
+    });
+}
+
+fn handleGlobalRelease(state: *browser.State) void {
+    if (state.drag.kind == .none) return;
+    for (dvui.events()) |event| {
+        if (event.evt == .mouse and event.evt.mouse.action == .release and event.evt.mouse.button == .left) {
+            state.drag.clear();
+            dvui.dragEnd();
+            return;
+        }
+    }
+}
+
+fn keyboard(state: *browser.State, action: *?layout.Action) void {
+    if (state.dialog.kind != .none or state.address_edit.active) return;
+    if (dvui.focusedWidgetId() != null and state.search_open) return;
+
+    for (dvui.events()) |*event| {
+        if (event.handled or event.evt != .key or event.evt.key.action != .down) continue;
+        const key = event.evt.key;
+        const ctrl = key.mod.control();
+        const shift = key.mod.shift();
+        const alt = key.mod.alt();
+
+        if (ctrl and key.code == .a) {
+            state.selection.selectAll(state.entries.visible.items);
+            event.handled = true;
+            return;
+        }
+        if (ctrl and key.code == .c and !state.isTrash()) {
+            action.* = .copy_selected;
+            event.handled = true;
+            return;
+        }
+        if (ctrl and key.code == .x and !state.isTrash()) {
+            action.* = .cut_selected;
+            event.handled = true;
+            return;
+        }
+        if (ctrl and key.code == .v and !state.isTrash()) {
+            action.* = .paste;
+            event.handled = true;
+            return;
+        }
+        if (ctrl and key.code == .f) {
+            state.search_open = true;
+            state.search_needs_focus = true;
+            event.handled = true;
+            return;
+        }
+        if (ctrl and key.code == .h) {
+            action.* = .toggle_hidden;
+            event.handled = true;
+            return;
+        }
+        if ((ctrl and key.code == .l) or key.code == .f4) {
+            state.address_edit.begin(state.currentLocation());
+            event.handled = true;
+            return;
+        }
+        if ((ctrl and key.code == .r) or key.code == .f5) {
+            action.* = .refresh;
+            event.handled = true;
+            return;
+        }
+        if (ctrl and shift and key.code == .n and !state.isTrash()) {
+            state.startNewFolderDialog();
+            event.handled = true;
+            return;
+        }
+        if (key.code == .f2 and !state.isTrash()) {
+            if (state.selection.primary) |idx| {
+                state.startRenameDialog(idx);
+                event.handled = true;
+                return;
+            }
+        }
+        if (key.code == .delete) {
+            if (state.selection.count() > 0) {
+                if (shift or state.isTrash()) {
+                    state.startDeletePermanentDialog();
+                } else {
+                    state.startTrashDialog();
+                }
+                event.handled = true;
+                return;
+            }
+        }
+        if (key.code == .backspace or (alt and key.code == .left)) {
+            action.* = .back;
+            event.handled = true;
+            return;
+        }
+        if (alt and key.code == .right) {
+            action.* = .forward;
+            event.handled = true;
+            return;
+        }
+        if (alt and key.code == .up) {
+            action.* = .up;
+            event.handled = true;
+            return;
+        }
+        if (key.code == .enter) {
+            if (state.selection.primary) |idx| {
+                action.* = .{ .open = idx };
+                event.handled = true;
+                return;
+            }
+        }
+        if (key.code == .up or key.code == .down or key.code == .left or key.code == .right) {
+            stepSelection(state, key.code == .up or key.code == .left);
+            event.handled = true;
+            return;
+        }
+    }
+}
+
+fn stepSelection(state: *browser.State, backwards: bool) void {
+    const visible = state.entries.visible.items;
+    if (visible.len == 0) return;
+
+    const current_pos: ?usize = if (state.selection.primary) |p|
+        std.mem.indexOfScalar(usize, visible, p)
+    else
+        null;
+
+    const next_pos: usize = if (current_pos) |pos|
+        if (backwards) (if (pos == 0) 0 else pos - 1) else @min(visible.len - 1, pos + 1)
+    else
+        0;
+
+    state.selection.selectSingle(visible[next_pos]);
+}
