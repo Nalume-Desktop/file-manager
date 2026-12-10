@@ -152,7 +152,7 @@ fn handleBookmarkRowEvents(
     if (state.drag.kind == .entries and releaseInside(row_rect)) {
         dropped_on_specific_row.* = true;
         if (Files.Text.init(bm.path)) |dest| {
-            action.* = .{ .drop_to_folder = dest };
+            action.* = if (state.drag.copy_mode) .{ .drop_copy_to_folder = dest } else .{ .drop_to_folder = dest };
         } else |_| {}
         state.drag.clear();
         dvui.dragEnd();

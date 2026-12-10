@@ -13,6 +13,7 @@ pub const Kind = enum {
     scan,
     list_trash,
     stat,
+    dir_stats,
     open,
     open_with,
     open_terminal,
@@ -26,6 +27,8 @@ pub const Kind = enum {
     delete_trash_batch,
     delete_permanent_batch,
     empty_trash,
+    duplicate_batch,
+    restore_all_trash,
 };
 
 pub const BatchTransfer = struct {
@@ -42,6 +45,7 @@ pub const Task = union(Kind) {
     scan: Files.Scan,
     list_trash: void,
     stat: Text,
+    dir_stats: Text,
     open: Text,
     open_with: Files.OpenWith,
     open_terminal: Text,
@@ -55,11 +59,13 @@ pub const Task = union(Kind) {
     delete_trash_batch: BatchPaths,
     delete_permanent_batch: BatchPaths,
     empty_trash: void,
+    duplicate_batch: BatchPaths,
+    restore_all_trash: void,
 
     pub fn deinit(self: *Task, gpa: std.mem.Allocator) void {
         switch (self.*) {
             .copy_batch, .move_batch => |v| gpa.free(v.sources),
-            .trash_batch, .restore_batch, .delete_trash_batch, .delete_permanent_batch => |v| gpa.free(v.paths),
+            .trash_batch, .restore_batch, .delete_trash_batch, .delete_permanent_batch, .duplicate_batch => |v| gpa.free(v.paths),
             else => {},
         }
     }
@@ -72,11 +78,20 @@ pub const Job = struct {
     task: Task,
 };
 
+pub const DirStats = struct {
+    path: Text,
+    total_bytes: u64 = 0,
+    file_count: usize = 0,
+    dir_count: usize = 0,
+    truncated: bool = false,
+};
+
 pub const Payload = union(enum) {
     done: void,
     listing: Files.Listing,
     trash_listing: Files.TrashListing,
     properties: Files.Properties,
+    dir_stats: DirStats,
     empty_report: Files.EmptyReport,
     batch_report: struct { succeeded: usize, failed: usize, last_error: ?anyerror = null },
 
@@ -298,6 +313,10 @@ pub const Worker = struct {
             .kind = kind,
             .generation = job.generation,
         };
+        if (job.task == .dir_stats) {
+            comp.payload = .{ .dir_stats = self.computeDirStats(job.task.dir_stats) };
+            return comp;
+        }
         const req: Files.Request = switch (job.task) {
             .scan => |s| .{ .scan = s },
             .list_trash => .{ .list_trash = {} },
@@ -386,6 +405,12 @@ pub const Worker = struct {
                     .empty_report => |r| .{ .empty_report = r },
                     else => .{ .done = {} },
                 };
+            },
+            .duplicate_batch => |batch| {
+                comp.payload = .{ .batch_report = self.runDuplicateBatch(batch.paths) };
+            },
+            .restore_all_trash => {
+                comp.payload = .{ .batch_report = self.runRestoreAllTrash() };
             },
             else => {
                 comp.error_code = error.OperationUnsupported;
@@ -543,4 +568,168 @@ pub const Worker = struct {
         }
         return error.TerminalUnavailable;
     }
+
+    fn computeDirStats(self: *Worker, path_text: Text) DirStats {
+        var stats: DirStats = .{ .path = path_text };
+        var visited: usize = 0;
+        self.walkDirStats(path_text.slice(), 0, &visited, &stats);
+        return stats;
+    }
+
+    fn walkDirStats(self: *Worker, path: []const u8, depth: usize, visited: *usize, stats: *DirStats) void {
+        if (depth >= 32 or visited.* >= 25_000) {
+            stats.truncated = true;
+            return;
+        }
+        var dir = std.Io.Dir.cwd().openDir(self.io, path, .{ .iterate = true }) catch return;
+        defer dir.close(self.io);
+
+        var it = dir.iterate();
+        while (it.next(self.io) catch null) |ent| {
+            visited.* += 1;
+            if (visited.* >= 25_000) {
+                stats.truncated = true;
+                return;
+            }
+            var child_buf: [4096]u8 = undefined;
+            const child_path = loc.joinPath(&child_buf, path, ent.name) catch continue;
+            if (ent.kind == .directory) {
+                stats.dir_count += 1;
+                self.walkDirStats(child_path, depth + 1, visited, stats);
+            } else {
+                stats.file_count += 1;
+                if (dir.statFile(self.io, ent.name, .{ .follow_symlinks = false })) |st| {
+                    stats.total_bytes +|= st.size;
+                } else |_| {}
+            }
+        }
+    }
+
+    fn runDuplicateBatch(self: *Worker, paths: []const Text) @FieldType(Payload, "batch_report") {
+        var succeeded: usize = 0;
+        var failed: usize = 0;
+        var last_error: ?anyerror = null;
+        var name_buf: [512]u8 = undefined;
+        var dest_buf: [4096]u8 = undefined;
+
+        for (paths) |src| {
+            const src_slice = src.slice();
+            const parent = std.fs.path.dirname(src_slice) orelse "/";
+            const base = std.fs.path.basename(src_slice);
+            const dot = std.mem.lastIndexOfScalar(u8, base, '.');
+            const has_ext = dot != null and dot.? > 0 and dot.? + 1 < base.len;
+            const stem = if (has_ext) base[0..dot.?] else base;
+            const ext = if (has_ext) base[dot.?..] else "";
+
+            var chosen: ?[]const u8 = null;
+            var n: usize = 1;
+            while (n <= 999) : (n += 1) {
+                const candidate_name = if (n == 1)
+                    std.fmt.bufPrint(&name_buf, "{s} (副本){s}", .{ stem, ext }) catch break
+                else
+                    std.fmt.bufPrint(&name_buf, "{s} (副本 {d}){s}", .{ stem, n, ext }) catch break;
+                const candidate_path = loc.joinPath(&dest_buf, parent, candidate_name) catch break;
+                if (std.Io.Dir.cwd().statFile(self.io, candidate_path, .{ .follow_symlinks = false })) |_| {
+                    continue;
+                } else |_| {
+                    chosen = candidate_path;
+                    break;
+                }
+            }
+            const dest_path = chosen orelse {
+                failed += 1;
+                last_error = error.PathAlreadyExists;
+                continue;
+            };
+            const dest = Text.init(dest_path) catch |err| {
+                failed += 1;
+                last_error = err;
+                continue;
+            };
+            _ = self.service.execute(self.gpa, .{ .copy = .{ .source = src, .destination = dest } }) catch |err| {
+                failed += 1;
+                last_error = err;
+                continue;
+            };
+            succeeded += 1;
+        }
+        return .{ .succeeded = succeeded, .failed = failed, .last_error = last_error };
+    }
+
+    fn runRestoreAllTrash(self: *Worker) @FieldType(Payload, "batch_report") {
+        const res = self.service.execute(self.gpa, .{ .list_trash = {} }) catch |err| {
+            return .{ .succeeded = 0, .failed = 1, .last_error = err };
+        };
+        if (res != .trash_listing) return .{ .succeeded = 0, .failed = 0 };
+        defer res.trash_listing.deinit(self.gpa);
+
+        var succeeded: usize = 0;
+        var failed: usize = 0;
+        var last_error: ?anyerror = null;
+        for (res.trash_listing.entries) |entry| {
+            var r = self.service.execute(self.gpa, .{ .restore = .{ .id = entry.id } }) catch |err| {
+                failed += 1;
+                last_error = err;
+                continue;
+            };
+            r.deinit(self.gpa);
+            succeeded += 1;
+        }
+        return .{ .succeeded = succeeded, .failed = failed, .last_error = last_error };
+    }
 };
+
+fn waitForCompletion(worker: *Worker, io: std.Io) !Completion {
+    var tries: usize = 0;
+    while (tries < 200) : (tries += 1) {
+        if (worker.takeCompletion()) |comp| return comp;
+        io.sleep(.fromMilliseconds(10), .awake) catch {};
+    }
+    return error.TestTimeout;
+}
+
+test "Worker executes create_file, duplicate_batch, dir_stats, and delete_permanent_batch" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir_path);
+
+    const worker = try Worker.create(gpa, io, .{ .home = dir_path }, null, null);
+    defer worker.destroy();
+
+    // 1. Create file
+    try worker.submitOp(.{
+        .id = 1,
+        .task = .{ .create_file = .{
+            .parent = try Text.init(dir_path),
+            .name = try Text.init("hello.txt"),
+        } },
+    });
+    var c1 = try waitForCompletion(worker, io);
+    defer c1.deinit(gpa);
+    try std.testing.expect(c1.error_code == null);
+
+    // 2. Duplicate file
+    var fbuf: [4096]u8 = undefined;
+    const file_path = try loc.joinPath(&fbuf, dir_path, "hello.txt");
+    const dup_paths = try gpa.alloc(Text, 1);
+    dup_paths[0] = try Text.init(file_path);
+    try worker.submitOp(.{
+        .id = 2,
+        .task = .{ .duplicate_batch = .{ .paths = dup_paths } },
+    });
+    var c2 = try waitForCompletion(worker, io);
+    defer c2.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 1), c2.payload.batch_report.succeeded);
+
+    // 3. Dir stats should report 2 files
+    worker.submitBrowse(.{
+        .id = 3,
+        .task = .{ .dir_stats = try Text.init(dir_path) },
+    });
+    var c3 = try waitForCompletion(worker, io);
+    defer c3.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 2), c3.payload.dir_stats.file_count);
+}

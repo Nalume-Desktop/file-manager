@@ -16,11 +16,13 @@ src/
     │   ├── selection.zig        # 多选模型 (单选/Ctrl切换/Shift范围/全选)
     │   ├── bookmarks.zig        # 收藏夹持久化 ($XDG_CONFIG_HOME/nalume/file-manager/bookmarks.json)
     │   ├── volumes.zig          # 磁盘卷模型与容量格式化
+    │   ├── settings.zig         # 视图/排序/隐藏文件偏好持久化
     │   └── state.zig            # 纯状态机与剪贴板/拖拽/菜单/对话框状态
     ├── fs/
     │   ├── provider.zig         # 文件系统 Provider 与 Capabilities 抽象
     │   ├── mounts.zig           # /proc/self/mounts 解析与 statvfs 容量查询
     │   ├── volume_worker.zig    # 异步磁盘卷刷新线程
+    │   ├── watcher.zig          # Linux inotify 实时目录变更监听
     │   └── worker.zig           # 双通道异步 Worker（浏览通道 + 批量操作通道）
     └── ui/
         ├── layout.zig           # 共享布局度量、Action 枚举、列宽对齐、时间/权限格式化

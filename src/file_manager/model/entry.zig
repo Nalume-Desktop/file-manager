@@ -8,6 +8,8 @@ pub const Entry = struct {
     name: []const u8,
     path: []const u8,
     trash_id: []const u8 = "",
+    original_path: []const u8 = "",
+    deleted_at: []const u8 = "",
     icon: []const u8 = "",
     kind: std.Io.File.Kind = .file,
     size: u64 = 0,

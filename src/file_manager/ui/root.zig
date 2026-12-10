@@ -1,4 +1,4 @@
-//! Top-level file manager UI composition, status/stats bars, floating drag badge, and keyboard shortcuts.
+//! Top-level file manager UI composition: Trash banner, stats/status bars, floating drag badge, and keyboard shortcuts.
 const std = @import("std");
 const dvui = @import("dvui");
 const Files = @import("file_operations");
@@ -60,10 +60,74 @@ fn renderContent(state: *browser.State, frame: layout.Frame, action: *?layout.Ac
 
     toolbar.render(state, action);
     layout.renderDivider(@src(), 290);
+    if (state.isTrash()) {
+        renderTrashBanner(state, action);
+    }
     renderStats(state);
     listing.render(state, frame, action);
     layout.renderDivider(@src(), 295);
     renderStatus(state, frame);
+}
+
+fn renderTrashBanner(state: *browser.State, action: *?layout.Action) void {
+    const has_items = state.entries.items.items.len > 0;
+    var banner = dvui.box(@src(), .{ .dir = .horizontal }, .{
+        .id_extra = 285,
+        .expand = .horizontal,
+        .min_size_content = .{ .h = 40 },
+        .max_size_content = .height(40),
+        .padding = .{ .x = 12, .w = 12 },
+        .margin = .{ .h = 6 },
+        .background = true,
+        .color_fill = .{ .color = C.raised },
+        .corners = .all(radii.control),
+        .tag = "fm-trash-banner",
+        .role = .none,
+    });
+    defer banner.deinit();
+
+    var buf: [64]u8 = undefined;
+    const msg = if (has_items)
+        std.fmt.bufPrint(&buf, "回收站中有 {d} 个项目，可随时还原或彻底清空", .{state.entries.items.items.len}) catch "回收站"
+    else
+        "回收站当前为空";
+    Components.text(@src(), msg, C.text, .{
+        .id_extra = 286,
+        .expand = .horizontal,
+        .gravity_y = 0.5,
+        .font = Theme.font(.caption),
+    });
+
+    if (Components.button(@src(), "全部还原", .{
+        .icon = dvui.entypo.ccw,
+        .tone = .neutral,
+        .enabled = has_items,
+    }, .{
+        .id_extra = 287,
+        .gravity_y = 0.5,
+        .min_size_content = .{ .h = 28 },
+        .max_size_content = .height(28),
+        .padding = .{ .x = 10, .w = 10 },
+        .margin = .{ .w = 8 },
+        .tag = "fm-trash-restore-all",
+    })) {
+        action.* = .restore_all_trash;
+    }
+
+    if (Components.button(@src(), "清空回收站", .{
+        .icon = dvui.entypo.trash,
+        .tone = .danger,
+        .enabled = has_items,
+    }, .{
+        .id_extra = 288,
+        .gravity_y = 0.5,
+        .min_size_content = .{ .h = 28 },
+        .max_size_content = .height(28),
+        .padding = .{ .x = 10, .w = 10 },
+        .tag = "fm-trash-empty-btn",
+    })) {
+        state.startEmptyTrashDialog();
+    }
 }
 
 fn renderStats(state: *browser.State) void {
@@ -166,7 +230,7 @@ fn renderStatus(state: *browser.State, frame: layout.Frame) void {
             });
         }
     } else {
-        Components.text(@src(), "回收站 · 可还原或彻底删除项目", C.muted, .{
+        Components.text(@src(), "回收站 · 右键项目可还原或彻底删除", C.muted, .{
             .id_extra = 297,
             .expand = .horizontal,
             .gravity_y = 0.5,
@@ -186,7 +250,7 @@ fn renderStatus(state: *browser.State, frame: layout.Frame) void {
 fn renderDragBadge(state: *browser.State) void {
     if (state.drag.kind == .none) return;
     const nat = dvui.currentWindow().mouse_pt.toNatural();
-    var rect: dvui.Rect = .{ .x = nat.x + 14, .y = nat.y + 14, .w = 180, .h = 30 };
+    var rect: dvui.Rect = .{ .x = nat.x + 14, .y = nat.y + 14, .w = 210, .h = 30 };
     var float = dvui.floatingWindow(@src(), .{
         .rect = &rect,
         .resize = .none,
@@ -203,7 +267,15 @@ fn renderDragBadge(state: *browser.State) void {
         .margin = .{},
     });
     defer float.deinit();
-    Components.text(@src(), state.drag.label.slice(), C.text, .{
+
+    var buf: [96]u8 = undefined;
+    const prefix: []const u8 = switch (state.drag.kind) {
+        .bookmark => "排序: ",
+        .entries => if (state.drag.copy_mode) "复制: " else "移动: ",
+        .none => "",
+    };
+    const text_str = std.fmt.bufPrint(&buf, "{s}{s}", .{ prefix, state.drag.label.slice() }) catch state.drag.label.slice();
+    Components.text(@src(), text_str, C.text, .{
         .id_extra = 1091,
         .gravity_y = 0.5,
         .font = Theme.font(.caption).withWeight(.bold),
@@ -211,11 +283,16 @@ fn renderDragBadge(state: *browser.State) void {
 }
 
 fn handleGlobalRelease(state: *browser.State) void {
-    if (state.drag.kind == .none) return;
+    if (state.drag.kind == .none and !state.marquee.active) return;
     for (dvui.events()) |event| {
         if (event.evt == .mouse and event.evt.mouse.action == .release and event.evt.mouse.button == .left) {
-            state.drag.clear();
-            dvui.dragEnd();
+            if (state.drag.kind != .none) {
+                state.drag.clear();
+                dvui.dragEnd();
+            }
+            if (state.marquee.active) {
+                state.marquee.clear();
+            }
             return;
         }
     }
@@ -251,6 +328,13 @@ fn keyboard(state: *browser.State, action: *?layout.Action) void {
             action.* = .paste;
             event.handled = true;
             return;
+        }
+        if (ctrl and key.code == .d and !state.isTrash()) {
+            if (state.selection.count() > 0) {
+                action.* = .duplicate_selected;
+                event.handled = true;
+                return;
+            }
         }
         if (ctrl and key.code == .f) {
             state.search_open = true;
@@ -318,15 +402,44 @@ fn keyboard(state: *browser.State, action: *?layout.Action) void {
                 return;
             }
         }
+        if (key.code == .home) {
+            jumpSelection(state, true, shift);
+            event.handled = true;
+            return;
+        }
+        if (key.code == .end) {
+            jumpSelection(state, false, shift);
+            event.handled = true;
+            return;
+        }
         if (key.code == .up or key.code == .down or key.code == .left or key.code == .right) {
-            stepSelection(state, key.code == .up or key.code == .left);
+            const cols: isize = if (state.view_mode == .grid) @intCast(@max(1, state.grid_columns)) else 1;
+            const delta: isize = switch (key.code) {
+                .left => -1,
+                .right => 1,
+                .up => -cols,
+                .down => cols,
+                else => 0,
+            };
+            stepSelection(state, delta, shift);
             event.handled = true;
             return;
         }
     }
 }
 
-fn stepSelection(state: *browser.State, backwards: bool) void {
+fn jumpSelection(state: *browser.State, to_start: bool, extend: bool) void {
+    const visible = state.entries.visible.items;
+    if (visible.len == 0) return;
+    const target = if (to_start) visible[0] else visible[visible.len - 1];
+    if (extend) {
+        state.selection.selectRange(target, visible);
+    } else {
+        state.selection.selectSingle(target);
+    }
+}
+
+fn stepSelection(state: *browser.State, delta: isize, extend: bool) void {
     const visible = state.entries.visible.items;
     if (visible.len == 0) return;
 
@@ -335,10 +448,15 @@ fn stepSelection(state: *browser.State, backwards: bool) void {
     else
         null;
 
-    const next_pos: usize = if (current_pos) |pos|
-        if (backwards) (if (pos == 0) 0 else pos - 1) else @min(visible.len - 1, pos + 1)
-    else
-        0;
+    const next_pos: usize = if (current_pos) |pos| blk: {
+        const signed: isize = @as(isize, @intCast(pos)) + delta;
+        const clamped = std.math.clamp(signed, 0, @as(isize, @intCast(visible.len - 1)));
+        break :blk @intCast(clamped);
+    } else 0;
 
-    state.selection.selectSingle(visible[next_pos]);
+    if (extend) {
+        state.selection.selectRange(visible[next_pos], visible);
+    } else {
+        state.selection.selectSingle(visible[next_pos]);
+    }
 }

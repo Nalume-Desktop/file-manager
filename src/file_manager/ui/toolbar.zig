@@ -49,7 +49,7 @@ pub fn render(state: *browser.State, action: *?layout.Action) void {
     const view_icon = if (state.view_mode == .grid) dvui.entypo.list else dvui.entypo.grid;
     const view_label = if (state.view_mode == .grid) "切换为列表视图" else "切换为网格视图";
     if (iconToggleButton(211, view_label, view_icon, false)) {
-        state.view_mode = if (state.view_mode == .grid) .list else .grid;
+        action.* = .{ .set_view_mode = if (state.view_mode == .grid) .list else .grid };
     }
 
     var sort_data: dvui.WidgetData = undefined;

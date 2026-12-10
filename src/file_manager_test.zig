@@ -1,4 +1,4 @@
-//! Comprehensive test suite for file-manager model, fs, and headless DVUI UI.
+//! Comprehensive test suite for file-manager model, fs, watcher, worker, and headless DVUI UI.
 const std = @import("std");
 const dvui = @import("dvui");
 const Files = @import("file_operations");
@@ -10,10 +10,13 @@ const entry_mod = @import("file_manager/model/entry.zig");
 const sel_mod = @import("file_manager/model/selection.zig");
 const bm_mod = @import("file_manager/model/bookmarks.zig");
 const vol_mod = @import("file_manager/model/volumes.zig");
+const settings_mod = @import("file_manager/model/settings.zig");
 const browser = @import("file_manager/model/state.zig");
 const mounts = @import("file_manager/fs/mounts.zig");
 const provider = @import("file_manager/fs/provider.zig");
 const worker_mod = @import("file_manager/fs/worker.zig");
+const vol_worker_mod = @import("file_manager/fs/volume_worker.zig");
+const watcher_mod = @import("file_manager/fs/watcher.zig");
 const layout = @import("file_manager/ui/layout.zig");
 const breadcrumb = @import("file_manager/ui/breadcrumb.zig");
 const ui_root = @import("file_manager/ui/root.zig");
@@ -24,8 +27,12 @@ test {
     _ = sel_mod;
     _ = bm_mod;
     _ = vol_mod;
+    _ = settings_mod;
     _ = mounts;
     _ = provider;
+    _ = worker_mod;
+    _ = vol_worker_mod;
+    _ = watcher_mod;
     _ = layout;
     _ = breadcrumb;
 }
@@ -95,11 +102,9 @@ test "headless UI renders sidebar, breadcrumb click, and right-click path editor
 
     try dvui.testing.settle(UiHarness.frame);
 
-    // Sidebar Trash entry and Favorites dropzone exist.
     _ = try dvui.testing.tagGet("fm-favorites-dropzone");
     _ = try dvui.testing.tagGet("fm-trash-entry");
 
-    // Breadcrumb bar exists and right-clicking it switches to IME text input mode.
     _ = try dvui.testing.tagGet("fm-breadcrumb-bar");
     try dvui.testing.moveTo("fm-breadcrumb-bar");
     try dvui.testing.click(.right);
@@ -109,13 +114,12 @@ test "headless UI renders sidebar, breadcrumb click, and right-click path editor
     _ = try dvui.testing.step(UiHarness.frame);
     _ = try dvui.testing.tagGet("fm-address-input");
 
-    // Pressing Escape cancels address edit mode back to breadcrumb.
     try dvui.testing.pressKey(.escape, .none);
     _ = try dvui.testing.step(UiHarness.frame);
     try std.testing.expect(!UiHarness.state.address_edit.active);
 }
 
-test "headless UI supports Ctrl+A multi-select, list view toggle, and new folder dialog" {
+test "headless UI supports Ctrl+A, Ctrl+D duplicate, list view, and new folder dialog" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
@@ -130,19 +134,56 @@ test "headless UI supports Ctrl+A multi-select, list view toggle, and new folder
 
     try dvui.testing.settle(UiHarness.frame);
 
-    // Ctrl+A selects all visible entries.
     try dvui.testing.pressKey(.a, .lcontrol);
     _ = try dvui.testing.step(UiHarness.frame);
     try std.testing.expectEqual(@as(usize, 2), UiHarness.state.selection.count());
 
-    // Switch to list view and settle cleanly.
+    try dvui.testing.pressKey(.d, .lcontrol);
+    _ = try dvui.testing.step(UiHarness.frame);
+    try std.testing.expect(UiHarness.last_action != null and UiHarness.last_action.? == .duplicate_selected);
+
     UiHarness.state.view_mode = .list;
     try dvui.testing.settle(UiHarness.frame);
 
-    // Click New Folder button and verify modal dialog opens.
     try dvui.testing.moveTo("fm-new-folder-btn");
     try dvui.testing.click(.left);
     _ = try dvui.testing.step(UiHarness.frame);
     try std.testing.expectEqual(browser.DialogKind.new_folder, UiHarness.state.dialog.kind);
     _ = try dvui.testing.tagGet("fm-modal-dialog");
+}
+
+test "headless UI renders Trash banner and Trash list columns" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    try populateSampleState(gpa);
+    defer UiHarness.state.deinit();
+
+    try UiHarness.state.location.set(loc.Location.trash());
+    UiHarness.state.view_mode = .list;
+
+    var trash_listing: Files.TrashListing = .{ .entries = try gpa.alloc(Files.TrashEntry, 1) };
+    defer trash_listing.deinit(gpa);
+    trash_listing.entries[0] = .{
+        .id = try Files.Text.init("old.txt"),
+        .name = try Files.Text.init("old.txt"),
+        .path = try Files.Text.init("/home/user/.local/share/Trash/files/old.txt"),
+        .kind = .file,
+        .size = 512,
+        .modified = 1_700_000_000 * std.time.ns_per_s,
+        .original_path = try Files.Text.init("/home/user/Documents/old.txt"),
+        .deleted_at = try Files.Text.init("2026-12-09T23:00:00"),
+    };
+    UiHarness.state.applyTrashListing(&trash_listing);
+
+    UiHarness.icon_service = try icons.Service.create(gpa, io, .{});
+    defer UiHarness.icon_service.destroy();
+
+    var window = try dvui.testing.init(.{ .window_size = .{ .w = 1024, .h = 720 } });
+    defer window.deinit();
+
+    try dvui.testing.settle(UiHarness.frame);
+    _ = try dvui.testing.tagGet("fm-trash-banner");
+    _ = try dvui.testing.tagGet("fm-trash-restore-all");
+    _ = try dvui.testing.tagGet("fm-trash-empty-btn");
 }

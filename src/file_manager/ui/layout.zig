@@ -18,6 +18,7 @@ pub const Action = union(enum) {
     set_sort: Files.Sort,
     toggle_descending,
     toggle_hidden,
+    set_view_mode: browser.ViewMode,
     create_directory: Files.CreateDirectory,
     create_file: Files.CreateDirectory,
     rename: Files.Rename,
@@ -26,10 +27,13 @@ pub const Action = union(enum) {
     restore_selected,
     delete_trash_selected,
     empty_trash,
+    restore_all_trash,
+    duplicate_selected,
     copy_selected,
     cut_selected,
     paste,
     drop_to_folder: Files.Text,
+    drop_copy_to_folder: Files.Text,
     drop_to_trash,
     add_bookmark: Files.Text,
     remove_bookmark: u64,
@@ -79,6 +83,26 @@ pub const ColumnLayout = struct {
         const fixed = row_pad_x * 2 + icon_w + size_w + time_w + kind_w + gap * 4;
         return .{
             .name_w = @max(140.0, available_width - fixed),
+        };
+    }
+};
+
+pub const TrashColumnLayout = struct {
+    pub const gap: f32 = 8;
+    pub const row_pad_x: f32 = 10;
+    pub const icon_w: f32 = 24;
+    pub const deleted_w: f32 = 152;
+    pub const size_w: f32 = 84;
+
+    name_w: f32,
+    origin_w: f32,
+
+    pub fn compute(available_width: f32) TrashColumnLayout {
+        const fixed = row_pad_x * 2 + icon_w + deleted_w + size_w + gap * 4;
+        const flex = @max(240.0, available_width - fixed);
+        return .{
+            .name_w = @max(120.0, flex * 0.44),
+            .origin_w = @max(120.0, flex * 0.56),
         };
     }
 };

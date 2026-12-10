@@ -103,6 +103,10 @@ fn renderItemMenu(state: *browser.State, action: *?layout.Action) void {
         action.* = .cut_selected;
         state.menu.kind = .none;
     }
+    if (Components.menuRow(@src(), "创建副本", .{ .icon = dvui.entypo.documents, .height = 36 }, .{ .id_extra = 919 })) {
+        action.* = .duplicate_selected;
+        state.menu.kind = .none;
+    }
     if (sel_count <= 1) {
         if (Components.menuRow(@src(), "重命名", .{ .icon = dvui.entypo.pencil, .height = 36 }, .{ .id_extra = 913 })) {
             state.startRenameDialog(idx);

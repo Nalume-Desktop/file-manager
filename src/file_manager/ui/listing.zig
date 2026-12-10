@@ -1,5 +1,5 @@
-//! Main file listing pane: Grid view & aligned 4-column sortable List view,
-//! multi-select (Ctrl/Shift), drag-and-drop initiation & folder drop targets, and blank-area context menu.
+//! Main file listing pane: Grid view & aligned 4-column sortable List view (with Trash-specific columns),
+//! multi-select (Ctrl/Shift + rubber-band marquee), drag-and-drop (Move / Ctrl+Copy), and blank-area context menu.
 const std = @import("std");
 const dvui = @import("dvui");
 const Files = @import("file_operations");
@@ -23,35 +23,97 @@ pub fn render(state: *browser.State, frame: layout.Frame, action: *?layout.Actio
     defer container.deinit();
 
     if (state.entries.visible.items.len == 0) {
+        state.marquee.clear();
         renderEmptyState(state, container);
         return;
     }
 
+    const pane_rect = container.data().borderRectScale().r;
     var item_hit_any = false;
-    switch (state.view_mode) {
-        .grid => renderGrid(state, frame, action, &item_hit_any),
-        .list => renderList(state, frame, action, &item_hit_any),
+    const marquee_rect = activeMarqueeRect(state);
+    if (marquee_rect != null) {
+        state.selection.clear();
     }
 
-    // Blank-area right-click opens background context menu; left-click clears selection.
-    const pane_rect = container.data().borderRectScale().r;
-    if (!item_hit_any) {
-        for (dvui.events()) |*event| {
-            if (event.evt != .mouse) continue;
-            const mouse = event.evt.mouse;
-            if (!pane_rect.contains(mouse.p)) continue;
-            if (mouse.action == .press and mouse.button == .right) {
-                const nat = mouse.p.toNatural();
-                state.menu.kind = .background;
-                state.menu.at = .{ nat.x, nat.y };
-                event.handled = true;
-                return;
-            }
-            if (mouse.action == .press and mouse.button == .left and !ctrlHeld(mouse.mod) and !shiftHeld(mouse.mod)) {
-                state.selection.clear();
+    switch (state.view_mode) {
+        .grid => renderGrid(state, frame, action, &item_hit_any, marquee_rect),
+        .list => if (state.isTrash())
+            renderTrashList(state, frame, action, &item_hit_any, marquee_rect)
+        else
+            renderList(state, frame, action, &item_hit_any, marquee_rect),
+    }
+
+    // Update live Ctrl modifier during drag.
+    if (state.drag.kind == .entries) {
+        for (dvui.events()) |event| {
+            switch (event.evt) {
+                .mouse => |m| state.drag.copy_mode = m.mod.control(),
+                .key => |k| state.drag.copy_mode = k.mod.control(),
+                else => {},
             }
         }
     }
+
+    // Blank-area interactions: right-click context menu, left-click clear + rubber-band marquee start.
+    for (dvui.events()) |*event| {
+        if (event.evt != .mouse) continue;
+        const mouse = event.evt.mouse;
+
+        if (state.marquee.active) {
+            if (mouse.action == .motion) {
+                state.marquee.cur_x = mouse.p.x;
+                state.marquee.cur_y = mouse.p.y;
+            } else if (mouse.action == .release and mouse.button == .left) {
+                state.marquee.clear();
+            }
+            continue;
+        }
+
+        if (item_hit_any or !pane_rect.contains(mouse.p)) continue;
+
+        if (mouse.action == .press and mouse.button == .right) {
+            const nat = mouse.p.toNatural();
+            state.menu.kind = .background;
+            state.menu.at = .{ nat.x, nat.y };
+            event.handled = true;
+            return;
+        }
+        if (mouse.action == .press and mouse.button == .left) {
+            if (!ctrlHeld(mouse.mod) and !shiftHeld(mouse.mod)) {
+                state.selection.clear();
+            }
+            state.marquee = .{
+                .active = true,
+                .start_x = mouse.p.x,
+                .start_y = mouse.p.y,
+                .cur_x = mouse.p.x,
+                .cur_y = mouse.p.y,
+            };
+        }
+    }
+
+    // Draw translucent marquee selection rectangle overlay.
+    if (activeMarqueeRect(state)) |mr| {
+        mr.fill(.all(4), .{ .color = .{ .color = C.accent.opacity(0.18) } });
+        mr.stroke(.all(4), .{ .thickness = 1.5, .color = .{ .color = C.accent.opacity(0.8) } });
+    }
+}
+
+fn activeMarqueeRect(state: *const browser.State) ?dvui.Rect.Physical {
+    if (!state.marquee.active) return null;
+    const dx = @abs(state.marquee.cur_x - state.marquee.start_x);
+    const dy = @abs(state.marquee.cur_y - state.marquee.start_y);
+    if (dx < 6 and dy < 6) return null;
+    return .{
+        .x = @min(state.marquee.start_x, state.marquee.cur_x),
+        .y = @min(state.marquee.start_y, state.marquee.cur_y),
+        .w = dx,
+        .h = dy,
+    };
+}
+
+fn rectsIntersect(a: dvui.Rect.Physical, b: dvui.Rect.Physical) bool {
+    return a.x < b.x + b.w and a.x + a.w > b.x and a.y < b.y + b.h and a.y + a.h > b.y;
 }
 
 fn renderEmptyState(state: *browser.State, container: *dvui.BoxWidget) void {
@@ -93,7 +155,20 @@ fn renderEmptyState(state: *browser.State, container: *dvui.BoxWidget) void {
     }
 }
 
-fn renderGrid(state: *browser.State, frame: layout.Frame, action: *?layout.Action, item_hit_any: *bool) void {
+fn renderGrid(
+    state: *browser.State,
+    frame: layout.Frame,
+    action: *?layout.Action,
+    item_hit_any: *bool,
+    marquee_rect: ?dvui.Rect.Physical,
+) void {
+    const avail_w = @max(
+        layout.Metrics.tile_width + layout.Metrics.tile_gap,
+        dvui.windowRect().w - layout.Metrics.sidebar_width - layout.Metrics.window_padding * 2 - layout.Metrics.card_gap - layout.Metrics.content_padding * 2 - 16,
+    );
+    const cell_w = layout.Metrics.tile_width + layout.Metrics.tile_gap;
+    state.grid_columns = @max(1, @as(usize, @intFromFloat(@floor(avail_w / cell_w))));
+
     var scroll = dvui.scrollArea(@src(), .{ .vertical = .auto, .horizontal = .none }, .{
         .id_extra = 410,
         .expand = .both,
@@ -161,11 +236,24 @@ fn renderGrid(state: *browser.State, frame: layout.Frame, action: *?layout.Actio
             });
         }
 
-        handleItemEvents(state, frame, action, entry_index, vis_idx, item, tile_data.borderRectScale().r, item_hit_any);
+        const item_rect = tile_data.borderRectScale().r;
+        if (marquee_rect) |mr| {
+            if (rectsIntersect(item_rect, mr)) {
+                state.selection.toggle(entry_index);
+            }
+        }
+        handleItemEvents(state, frame, action, entry_index, vis_idx, item, item_rect, item_hit_any);
     }
 }
 
-fn renderList(state: *browser.State, frame: layout.Frame, action: *?layout.Action, item_hit_any: *bool) void {
+fn renderList(
+    state: *browser.State,
+    frame: layout.Frame,
+    action: *?layout.Action,
+    item_hit_any: *bool,
+    marquee_rect: ?dvui.Rect.Physical,
+) void {
+    state.grid_columns = 1;
     const avail_w = dvui.windowRect().w - layout.Metrics.sidebar_width - layout.Metrics.window_padding * 2 - layout.Metrics.card_gap - layout.Metrics.content_padding * 2;
     const cols = layout.ColumnLayout.compute(@max(320.0, avail_w));
 
@@ -269,7 +357,167 @@ fn renderList(state: *browser.State, frame: layout.Frame, action: *?layout.Actio
             });
         }
 
-        handleItemEvents(state, frame, action, entry_index, vis_idx, item, row_data.borderRectScale().r, item_hit_any);
+        const item_rect = row_data.borderRectScale().r;
+        if (marquee_rect) |mr| {
+            if (rectsIntersect(item_rect, mr)) {
+                state.selection.toggle(entry_index);
+            }
+        }
+        handleItemEvents(state, frame, action, entry_index, vis_idx, item, item_rect, item_hit_any);
+    }
+}
+
+fn renderTrashList(
+    state: *browser.State,
+    frame: layout.Frame,
+    action: *?layout.Action,
+    item_hit_any: *bool,
+    marquee_rect: ?dvui.Rect.Physical,
+) void {
+    state.grid_columns = 1;
+    const avail_w = dvui.windowRect().w - layout.Metrics.sidebar_width - layout.Metrics.window_padding * 2 - layout.Metrics.card_gap - layout.Metrics.content_padding * 2;
+    const cols = layout.TrashColumnLayout.compute(@max(320.0, avail_w));
+
+    // Trash list header
+    {
+        var hdr = dvui.box(@src(), .{ .dir = .horizontal }, .{
+            .id_extra = 460,
+            .expand = .horizontal,
+            .min_size_content = .{ .h = 28 },
+            .max_size_content = .height(28),
+            .padding = .{ .x = layout.TrashColumnLayout.row_pad_x, .w = layout.TrashColumnLayout.row_pad_x },
+            .margin = .{ .h = 4 },
+            .background = true,
+            .color_fill = .{ .color = C.raised },
+            .corners = .all(6),
+            .role = .none,
+        });
+        defer hdr.deinit();
+
+        var spacer = dvui.box(@src(), .{}, .{
+            .id_extra = 461,
+            .min_size_content = .{ .w = layout.TrashColumnLayout.icon_w },
+            .max_size_content = .width(layout.TrashColumnLayout.icon_w),
+            .margin = .{ .w = layout.TrashColumnLayout.gap },
+            .role = .none,
+        });
+        spacer.deinit();
+
+        if (headerSortButton(462, "名称", .name, state.sort, state.descending, cols.name_w, 0, true)) {
+            triggerHeaderSort(state, .name, action);
+        }
+        dvui.labelNoFmt(@src(), "原位置", .{ .align_x = 0, .align_y = 0.5 }, .{
+            .id_extra = 463,
+            .min_size_content = .{ .w = cols.origin_w },
+            .max_size_content = .width(cols.origin_w),
+            .gravity_y = 0.5,
+            .margin = .{ .w = layout.TrashColumnLayout.gap },
+            .font = Theme.font(.caption),
+            .color_text = .{ .color = C.muted },
+        });
+        if (headerSortButton(464, "删除时间", .modified, state.sort, state.descending, layout.TrashColumnLayout.deleted_w, 0, false)) {
+            triggerHeaderSort(state, .modified, action);
+        }
+        if (headerSortButton(465, "大小", .size, state.sort, state.descending, layout.TrashColumnLayout.size_w, 1.0, false)) {
+            triggerHeaderSort(state, .size, action);
+        }
+    }
+
+    var scroll = dvui.scrollArea(@src(), .{ .vertical = .auto, .horizontal = .none }, .{
+        .id_extra = 470,
+        .expand = .both,
+        .padding = .{},
+        .margin = .{},
+        .role = .none,
+    });
+    defer scroll.deinit();
+
+    for (state.entries.visible.items, 0..) |entry_index, vis_idx| {
+        const item = &state.entries.items.items[entry_index];
+        const selected = state.selection.isSelected(entry_index);
+
+        var row_data: dvui.WidgetData = undefined;
+        var row = dvui.box(@src(), .{ .dir = .horizontal }, .{
+            .id_extra = 12000 + entry_index,
+            .data_out = &row_data,
+            .expand = .horizontal,
+            .min_size_content = .{ .h = layout.Metrics.list_row_height },
+            .max_size_content = .height(layout.Metrics.list_row_height),
+            .padding = .{ .x = layout.TrashColumnLayout.row_pad_x, .w = layout.TrashColumnLayout.row_pad_x },
+            .margin = .{ .h = 1 },
+            .background = selected,
+            .color_fill = .{ .color = C.selected },
+            .corners = .all(radii.control),
+            .role = .none,
+        });
+        {
+            defer row.deinit();
+
+            {
+                var icon_cell = dvui.box(@src(), .{ .dir = .horizontal }, .{
+                    .id_extra = 13000 + entry_index,
+                    .min_size_content = .{ .w = layout.TrashColumnLayout.icon_w },
+                    .max_size_content = .width(layout.TrashColumnLayout.icon_w),
+                    .gravity_y = 0.5,
+                    .margin = .{ .w = layout.TrashColumnLayout.gap },
+                    .role = .none,
+                });
+                defer icon_cell.deinit();
+                fileIcon(frame, item, @intFromFloat(layout.Metrics.list_icon_size), 14000 + entry_index, true, 1.0);
+            }
+
+            dvui.labelNoFmt(@src(), item.name, .{ .ellipsize = true, .align_y = 0.5 }, .{
+                .id_extra = 15000 + entry_index,
+                .min_size_content = .{ .w = cols.name_w },
+                .max_size_content = .width(cols.name_w),
+                .expand = .horizontal,
+                .gravity_y = 0.5,
+                .margin = .{ .w = layout.TrashColumnLayout.gap },
+                .font = Theme.font(.control).withWeight(if (selected) .bold else .normal),
+                .color_text = .{ .color = if (selected) C.accent else C.text },
+            });
+
+            const origin = if (item.original_path.len > 0) item.original_path else "—";
+            dvui.labelNoFmt(@src(), origin, .{ .ellipsize = true, .align_y = 0.5 }, .{
+                .id_extra = 16000 + entry_index,
+                .min_size_content = .{ .w = cols.origin_w },
+                .max_size_content = .width(cols.origin_w),
+                .gravity_y = 0.5,
+                .margin = .{ .w = layout.TrashColumnLayout.gap },
+                .font = Theme.font(.caption),
+                .color_text = .{ .color = C.muted },
+            });
+
+            const del_at = if (item.deleted_at.len > 0) item.deleted_at else "—";
+            dvui.labelNoFmt(@src(), del_at, .{ .ellipsize = true, .align_y = 0.5 }, .{
+                .id_extra = 17000 + entry_index,
+                .min_size_content = .{ .w = layout.TrashColumnLayout.deleted_w },
+                .max_size_content = .width(layout.TrashColumnLayout.deleted_w),
+                .gravity_y = 0.5,
+                .margin = .{ .w = layout.TrashColumnLayout.gap },
+                .font = Theme.font(.caption),
+                .color_text = .{ .color = C.muted },
+            });
+
+            var sbuf: [32]u8 = undefined;
+            const size_str: []const u8 = if (item.kind == .directory) "—" else layout.formatSize(item.size, &sbuf);
+            dvui.labelNoFmt(@src(), size_str, .{ .align_x = 1.0, .align_y = 0.5 }, .{
+                .id_extra = 18000 + entry_index,
+                .min_size_content = .{ .w = layout.TrashColumnLayout.size_w },
+                .max_size_content = .width(layout.TrashColumnLayout.size_w),
+                .gravity_y = 0.5,
+                .font = Theme.font(.caption),
+                .color_text = .{ .color = C.muted },
+            });
+        }
+
+        const item_rect = row_data.borderRectScale().r;
+        if (marquee_rect) |mr| {
+            if (rectsIntersect(item_rect, mr)) {
+                state.selection.toggle(entry_index);
+            }
+        }
+        handleItemEvents(state, frame, action, entry_index, vis_idx, item, item_rect, item_hit_any);
     }
 }
 
@@ -288,7 +536,6 @@ fn renderListHeader(state: *browser.State, cols: layout.ColumnLayout, action: *?
     });
     defer hdr.deinit();
 
-    // Icon spacer
     var spacer = dvui.box(@src(), .{}, .{
         .id_extra = 441,
         .min_size_content = .{ .w = layout.ColumnLayout.icon_w },
@@ -377,12 +624,11 @@ fn handleItemEvents(
     item_hit_any: *bool,
 ) void {
     _ = vis_idx;
-    // Drop onto directory item.
     if (state.drag.kind == .entries and item.kind == .directory and !state.selection.isSelected(entry_index) and !state.isTrash()) {
         for (dvui.events()) |*event| {
             if (event.evt == .mouse and event.evt.mouse.action == .release and event.evt.mouse.button == .left and rect.contains(event.evt.mouse.p)) {
                 if (Files.Text.init(item.path)) |dest| {
-                    action.* = .{ .drop_to_folder = dest };
+                    action.* = if (state.drag.copy_mode) .{ .drop_copy_to_folder = dest } else .{ .drop_to_folder = dest };
                 } else |_| {}
                 state.drag.clear();
                 dvui.dragEnd();
@@ -430,7 +676,7 @@ fn handleItemEvents(
         }
 
         if (mouse.action == .release and mouse.button == .left and !ctrlHeld(mouse.mod) and !shiftHeld(mouse.mod)) {
-            if (state.drag.kind == .none and state.selection.count() > 1 and state.selection.isSelected(entry_index)) {
+            if (state.drag.kind == .none and !state.marquee.active and state.selection.count() > 1 and state.selection.isSelected(entry_index)) {
                 state.selection.selectSingle(entry_index);
             }
         }
@@ -448,7 +694,6 @@ fn handleItemEvents(
         }
     }
 
-    // Activate drag state once mouse moves beyond DVUI drag threshold.
     if (state.drag.kind == .none and !state.isTrash() and dvui.dragName("fm_entries")) {
         if (dvui.dragging(dvui.currentWindow().mouse_pt, "fm_entries") != null and state.selection.isSelected(entry_index)) {
             beginEntriesDrag(state);
@@ -465,6 +710,7 @@ fn beginEntriesDrag(state: *browser.State) void {
     state.drag.count = indices.len;
     state.drag.has_directory = false;
     state.drag.first_dir_path = .{};
+    state.drag.copy_mode = false;
 
     for (indices) |idx| {
         const entry = state.entries.items.items[idx];

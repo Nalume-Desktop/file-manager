@@ -100,7 +100,25 @@ fn renderTextInputDialog(
     }
 
     const name_slice = std.mem.trim(u8, state.dialog.textSlice(), " \t\r\n");
-    const valid = name_slice.len > 0 and std.mem.indexOfScalar(u8, name_slice, '/') == null;
+    const has_slash = std.mem.indexOfScalar(u8, name_slice, '/') != null;
+    const is_dot = std.mem.eql(u8, name_slice, ".") or std.mem.eql(u8, name_slice, "..");
+    const orig_name = if (is_rename) std.fs.path.basename(state.dialog.single_path.slice()) else "";
+    const duplicate = name_slice.len > 0 and (!is_rename or !std.mem.eql(u8, name_slice, orig_name)) and state.hasEntryNamed(name_slice);
+    const valid = name_slice.len > 0 and !has_slash and !is_dot and !duplicate;
+
+    if (has_slash or is_dot) {
+        Components.text(@src(), "名称不能包含 / 或为 . / ..", C.danger, .{
+            .id_extra = 9821,
+            .margin = .{ .h = 10 },
+            .font = Theme.font(.caption),
+        });
+    } else if (duplicate) {
+        Components.text(@src(), "当前目录已存在同名项目", C.danger, .{
+            .id_extra = 9822,
+            .margin = .{ .h = 10 },
+            .font = Theme.font(.caption),
+        });
+    }
 
     var submit = res.enter_pressed and valid;
     {
@@ -189,7 +207,19 @@ fn renderPropertiesDialog(state: *browser.State) void {
     var tbuf: [32]u8 = undefined;
     var pbuf: [10]u8 = undefined;
     var ibuf: [32]u8 = undefined;
-    const size_str = layout.formatSize(p.size, &sbuf);
+    var dir_size_buf: [96]u8 = undefined;
+    const size_str: []const u8 = if (p.kind == .directory) blk: {
+        if (p.dir_stats_loading) break :blk "正在计算...";
+        var bbuf: [32]u8 = undefined;
+        const bytes_s = layout.formatSize(p.dir_total_bytes, &bbuf);
+        const suffix = if (p.dir_truncated) "+" else "";
+        break :blk std.fmt.bufPrint(&dir_size_buf, "{s}{s}（{d} 个文件，{d} 个文件夹）", .{
+            bytes_s,
+            suffix,
+            p.dir_file_count,
+            p.dir_dir_count,
+        }) catch bytes_s;
+    } else layout.formatSize(p.size, &sbuf);
     const time_str = layout.formatModified(p.modified, &tbuf);
     const perm_str = layout.formatPermissions(p.permissions, &pbuf);
     const inode_str = std.fmt.bufPrint(&ibuf, "{d} (链接 {d})", .{ p.inode, p.links }) catch "";

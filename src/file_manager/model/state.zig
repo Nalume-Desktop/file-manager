@@ -125,6 +125,11 @@ pub const Properties = struct {
     permissions: u32 = 0,
     inode: u64 = 0,
     links: u64 = 0,
+    dir_stats_loading: bool = false,
+    dir_total_bytes: u64 = 0,
+    dir_file_count: usize = 0,
+    dir_dir_count: usize = 0,
+    dir_truncated: bool = false,
 };
 
 pub const Dialog = struct {
@@ -197,8 +202,21 @@ pub const DragState = struct {
     count: usize = 0,
     has_directory: bool = false,
     first_dir_path: Text = .{},
+    copy_mode: bool = false,
 
     pub fn clear(self: *DragState) void {
+        self.* = .{};
+    }
+};
+
+pub const MarqueeState = struct {
+    active: bool = false,
+    start_x: f32 = 0,
+    start_y: f32 = 0,
+    cur_x: f32 = 0,
+    cur_y: f32 = 0,
+
+    pub fn clear(self: *MarqueeState) void {
         self.* = .{};
     }
 };
@@ -224,6 +242,8 @@ pub const State = struct {
     clipboard: Clipboard = .{},
     clipboard_revision: u64 = 0,
     drag: DragState = .{},
+    marquee: MarqueeState = .{},
+    grid_columns: usize = 1,
     menu: MenuState = .{},
     dialog: Dialog = .{},
     toast: [192]u8 = @splat(0),
@@ -465,7 +485,25 @@ pub const State = struct {
             .permissions = properties.permissions,
             .inode = @intCast(properties.inode),
             .links = @intCast(properties.link_count),
+            .dir_stats_loading = properties.entry.kind == .directory,
         };
+    }
+
+    pub fn applyDirStats(self: *State, path: []const u8, total_bytes: u64, file_count: usize, dir_count: usize, truncated: bool) void {
+        if (self.dialog.kind != .properties) return;
+        if (!std.mem.eql(u8, self.dialog.properties.path.slice(), path)) return;
+        self.dialog.properties.dir_stats_loading = false;
+        self.dialog.properties.dir_total_bytes = total_bytes;
+        self.dialog.properties.dir_file_count = file_count;
+        self.dialog.properties.dir_dir_count = dir_count;
+        self.dialog.properties.dir_truncated = truncated;
+    }
+
+    pub fn hasEntryNamed(self: *const State, name: []const u8) bool {
+        for (self.entries.items.items) |item| {
+            if (std.mem.eql(u8, item.name, name)) return true;
+        }
+        return false;
     }
 
     pub fn kindLabel(kind: std.Io.File.Kind) []const u8 {

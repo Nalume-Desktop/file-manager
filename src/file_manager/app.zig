@@ -1,5 +1,5 @@
 //! File manager application: Wayland window lifecycle, shared theme/font/appearance bus,
-//! async filesystem & mount workers, and action dispatch.
+//! persistent preferences, inotify directory watcher, async filesystem & mount workers, and action dispatch.
 const std = @import("std");
 const dvui = @import("dvui");
 const views = @import("views");
@@ -13,8 +13,11 @@ const Subscriber = @import("appearance_bus").Subscriber;
 
 const browser = @import("model/state.zig");
 const loc = @import("model/location.zig");
+const settings_mod = @import("model/settings.zig");
+const mounts = @import("fs/mounts.zig");
 const worker_mod = @import("fs/worker.zig");
 const vol_worker_mod = @import("fs/volume_worker.zig");
+const watcher_mod = @import("fs/watcher.zig");
 const ui_root = @import("ui/root.zig");
 const layout = @import("ui/layout.zig");
 
@@ -52,7 +55,8 @@ const App = struct {
     fonts: *Fonts = undefined,
     icon_service: *icons.Service = undefined,
     worker: *worker_mod.Worker = undefined,
-    vol_worker: *vol_worker_mod.VolumeWorker = undefined,
+    vol_worker: *vol_worker_mod.Worker = undefined,
+    watcher: ?*watcher_mod.Watcher = null,
     subscriber: ?*Subscriber = null,
     appearance_path: ?[]u8 = null,
     config_dir: ?[]u8 = null,
@@ -95,7 +99,7 @@ const App = struct {
         app.manager.font_hooks = app.fonts.hooks();
 
         if (app.appearance_path != null) {
-            app.subscriber = Subscriber.create(gpa, init.io, .{ .context = &app.waker, .notify = wakeFromBg }) catch null;
+            app.subscriber = Subscriber.create(gpa, init.io, .{ .context = &app.waker, .notify = wakeAppearance }) catch null;
         }
         errdefer if (app.subscriber) |sub| sub.destroy();
 
@@ -114,8 +118,21 @@ const App = struct {
         }, &app.waker, wakeFromBg);
         errdefer app.worker.destroy();
 
-        app.vol_worker = try vol_worker_mod.VolumeWorker.create(gpa, init.io, &app.waker, wakeFromBg);
+        app.vol_worker = try vol_worker_mod.Worker.create(gpa, init.io, &app.waker, wakeFromBg);
         errdefer app.vol_worker.destroy();
+
+        app.watcher = watcher_mod.Watcher.create(gpa, init.io, &app.waker, wakeFromBg) catch null;
+        errdefer if (app.watcher) |w| w.destroy();
+
+        // Restore UI preferences.
+        if (app.config_dir) |dir| {
+            if (settings_mod.Preferences.loadFromDir(gpa, init.io, dir)) |prefs| {
+                app.state.view_mode = prefs.view_mode;
+                app.state.sort = prefs.sort;
+                app.state.descending = prefs.descending;
+                app.state.show_hidden = prefs.show_hidden;
+            } else |_| {}
+        }
 
         // Load saved bookmarks or populate defaults on first run.
         var loaded_bookmarks = false;
@@ -135,11 +152,19 @@ const App = struct {
         });
         errdefer app.view.deinit();
 
-        const start_loc = loc.Location.local(home);
+        var start_loc = loc.Location.local(home);
+        const args = init.minimal.args.toSlice(init.arena.allocator()) catch &.{};
+        if (args.len >= 2) {
+            if (loc.parseUserInput(args[1], home, home)) |parsed| {
+                start_loc = parsed;
+            } else |_| {}
+        }
+
         try app.state.location.set(start_loc);
         app.state.history.push(start_loc) catch {};
+        app.updateWatcher();
         app.requestScan();
-        app.vol_worker.triggerRefresh();
+        app.vol_worker.requestRefresh();
         return app;
     }
 
@@ -147,6 +172,7 @@ const App = struct {
         if (self.manager.hasView(self.view)) self.view.deinit();
         self.manager.deinit();
         if (self.subscriber) |sub| sub.destroy();
+        if (self.watcher) |w| w.destroy();
         self.fonts.destroy();
         self.icon_service.destroy();
         self.vol_worker.destroy();
@@ -169,6 +195,14 @@ const App = struct {
                     if (self.appearance.load(self.gpa, self.io, self.appearance_path.?, .reload)) |_| {
                         self.view.requestRedraw();
                     } else |err| std.log.warn("Could not reload appearance: {s}", .{@errorName(err)});
+                }
+            }
+
+            if (self.watcher) |w| {
+                if (w.takeDirty() and !self.state.isTrash()) {
+                    self.requestScan();
+                    self.vol_worker.requestRefresh();
+                    self.view.requestRedraw();
                 }
             }
 
@@ -216,10 +250,9 @@ const App = struct {
     }
 
     fn pumpVolumes(self: *App) bool {
-        if (self.vol_worker.takeLatest()) |list| {
-            var owned = list;
-            self.state.volumes.replaceFrom(&owned);
-            owned.deinit();
+        if (self.vol_worker.takeResult()) |vols| {
+            defer mounts.freeVolumes(self.gpa, vols);
+            self.state.volumes.replaceFrom(vols) catch {};
             return true;
         }
         return false;
@@ -251,14 +284,28 @@ const App = struct {
             },
             .stat => {
                 if (comp.payload == .properties) {
-                    const name = std.fs.path.basename(comp.payload.properties.entry.path.slice());
-                    self.state.applyProperties(comp.payload.properties, name);
+                    const props = comp.payload.properties;
+                    const name = std.fs.path.basename(props.entry.path.slice());
+                    self.state.applyProperties(props, name);
+                    if (props.entry.kind == .directory) {
+                        self.worker.submitBrowse(.{
+                            .id = self.nextId(),
+                            .generation = self.listing_generation,
+                            .task = .{ .dir_stats = props.entry.path },
+                        });
+                    }
+                }
+            },
+            .dir_stats => {
+                if (comp.payload == .dir_stats) {
+                    const ds = comp.payload.dir_stats;
+                    self.state.applyDirStats(ds.path.slice(), ds.total_bytes, ds.file_count, ds.dir_count, ds.truncated);
                 }
             },
             .create_directory, .create_file, .rename => {
                 self.requestScan();
             },
-            .copy_batch, .move_batch => {
+            .copy_batch, .move_batch, .duplicate_batch => {
                 if (comp.payload == .batch_report) {
                     const rep = comp.payload.batch_report;
                     if (comp.kind == .move_batch and rep.failed == 0) {
@@ -266,10 +313,15 @@ const App = struct {
                             if (rev == self.state.clipboard.revision) self.state.clipboard.clear();
                         }
                     }
-                    self.notifyBatch("已完成", rep.succeeded, rep.failed);
+                    const verb: []const u8 = switch (comp.kind) {
+                        .duplicate_batch => "已创建副本",
+                        .move_batch => "已移动",
+                        else => "已复制",
+                    };
+                    self.notifyBatch(verb, rep.succeeded, rep.failed);
                 }
                 self.requestScan();
-                self.vol_worker.triggerRefresh();
+                self.vol_worker.requestRefresh();
             },
             .trash_batch => {
                 if (comp.payload == .batch_report) {
@@ -279,7 +331,7 @@ const App = struct {
                 self.requestScan();
                 self.requestTrashCount();
             },
-            .restore_batch => {
+            .restore_batch, .restore_all_trash => {
                 if (comp.payload == .batch_report) {
                     const rep = comp.payload.batch_report;
                     self.notifyBatch("已还原", rep.succeeded, rep.failed);
@@ -294,7 +346,7 @@ const App = struct {
                 }
                 self.requestScan();
                 self.requestTrashCount();
-                self.vol_worker.triggerRefresh();
+                self.vol_worker.requestRefresh();
             },
             .empty_trash => {
                 self.state.trash_count = 0;
@@ -331,35 +383,47 @@ const App = struct {
             },
             .refresh => {
                 self.requestScan();
-                self.vol_worker.triggerRefresh();
+                self.vol_worker.requestRefresh();
+            },
+            .set_view_mode => |mode| {
+                self.state.view_mode = mode;
+                self.persistPreferences();
+                self.warmIcons();
             },
             .set_sort => |sort| {
                 self.state.sort = sort;
                 self.state.reconcileVisibility();
+                self.persistPreferences();
             },
             .toggle_descending => {
                 self.state.descending = !self.state.descending;
                 self.state.reconcileVisibility();
+                self.persistPreferences();
             },
             .toggle_hidden => {
                 self.state.show_hidden = !self.state.show_hidden;
                 self.state.reconcileVisibility();
+                self.persistPreferences();
             },
             .create_directory => |req| {
-                _ = self.worker.enqueueOp(self.nextId(), 0, null, .{ .create_directory = req }) catch {};
+                self.worker.submitOp(.{ .id = self.nextId(), .task = .{ .create_directory = req } }) catch {};
             },
             .create_file => |req| {
-                _ = self.worker.enqueueOp(self.nextId(), 0, null, .{ .create_file = req }) catch {};
+                self.worker.submitOp(.{ .id = self.nextId(), .task = .{ .create_file = req } }) catch {};
             },
             .rename => |req| {
-                _ = self.worker.enqueueOp(self.nextId(), 0, null, .{ .rename = req }) catch {};
+                self.worker.submitOp(.{ .id = self.nextId(), .task = .{ .rename = req } }) catch {};
             },
             .trash_selected => self.enqueueSelectedPaths(.trash_batch),
             .delete_permanent_selected => self.enqueueSelectedPaths(.delete_permanent_batch),
+            .duplicate_selected => self.enqueueSelectedPaths(.duplicate_batch),
             .restore_selected => self.enqueueSelectedTrashIds(.restore_batch),
             .delete_trash_selected => self.enqueueSelectedTrashIds(.delete_trash_batch),
+            .restore_all_trash => {
+                self.worker.submitOp(.{ .id = self.nextId(), .task = .{ .restore_all_trash = {} } }) catch {};
+            },
             .empty_trash => {
-                _ = self.worker.enqueueOp(self.nextId(), 0, null, .{ .empty_trash = {} }) catch {};
+                self.worker.submitOp(.{ .id = self.nextId(), .task = .{ .empty_trash = {} } }) catch {};
             },
             .copy_selected => {
                 const count = self.state.stashSelection(false);
@@ -378,7 +442,8 @@ const App = struct {
                 }
             },
             .paste => self.pasteClipboard(),
-            .drop_to_folder => |dest| self.dropSelectionToFolder(dest),
+            .drop_to_folder => |dest| self.dropSelectionToFolder(dest, false),
+            .drop_copy_to_folder => |dest| self.dropSelectionToFolder(dest, true),
             .drop_to_trash => self.enqueueSelectedPaths(.trash_batch),
             .add_bookmark => |path| {
                 const label = std.fs.path.basename(path.slice());
@@ -402,12 +467,16 @@ const App = struct {
             .properties => |idx| {
                 if (idx < self.state.entries.items.items.len) {
                     const p = Files.Text.init(self.state.entries.items.items[idx].path) catch return;
-                    _ = self.worker.enqueueBrowse(self.nextId(), self.listing_generation, .{ .stat = p }) catch {};
+                    self.worker.submitBrowse(.{
+                        .id = self.nextId(),
+                        .generation = self.listing_generation,
+                        .task = .{ .stat = p },
+                    });
                 }
             },
             .open_terminal => {
                 if (!self.state.isTrash()) {
-                    _ = self.worker.enqueueOp(self.nextId(), 0, null, .{ .open_terminal = self.state.location.path }) catch {};
+                    self.worker.submitOp(.{ .id = self.nextId(), .task = .{ .open_terminal = self.state.location.path } }) catch {};
                 }
             },
             .copy_path => |idx| {
@@ -424,7 +493,18 @@ const App = struct {
         if (push_history) self.state.history.push(target) catch {};
         self.state.selection.clear();
         self.state.menu.kind = .none;
+        self.updateWatcher();
         self.requestScan();
+    }
+
+    fn updateWatcher(self: *App) void {
+        if (self.watcher) |w| {
+            if (self.state.isTrash()) {
+                w.watchPath(null);
+            } else {
+                w.watchPath(self.state.location.path.slice());
+            }
+        }
     }
 
     fn openEntry(self: *App, idx: usize) void {
@@ -435,7 +515,7 @@ const App = struct {
             self.navigateTo(loc.Location.local(item.path), true);
         } else {
             const p = Files.Text.init(item.path) catch return;
-            _ = self.worker.enqueueOp(self.nextId(), 0, null, .{ .open = p }) catch {};
+            self.worker.submitOp(.{ .id = self.nextId(), .task = .{ .open = p } }) catch {};
         }
     }
 
@@ -451,12 +531,14 @@ const App = struct {
             .{ .move_batch = transfer }
         else
             .{ .copy_batch = transfer };
-        _ = self.worker.enqueueOp(self.nextId(), 0, self.state.clipboard.revision, task) catch {
-            self.gpa.free(sources);
-        };
+        self.worker.submitOp(.{
+            .id = self.nextId(),
+            .clipboard_revision = self.state.clipboard.revision,
+            .task = task,
+        }) catch {};
     }
 
-    fn dropSelectionToFolder(self: *App, dest: Files.Text) void {
+    fn dropSelectionToFolder(self: *App, dest: Files.Text, is_copy: bool) void {
         const indices = self.state.selection.ordered(self.gpa, self.state.entries.visible.items) catch return;
         defer self.gpa.free(indices);
         if (indices.len == 0) return;
@@ -473,14 +555,16 @@ const App = struct {
             self.gpa.free(sources);
             return;
         }
-        _ = self.worker.enqueueOp(self.nextId(), 0, null, .{
-            .move_batch = .{ .sources = sources, .dest_dir = dest, .cut = true },
-        }) catch {
-            self.gpa.free(sources);
+        const transfer: worker_mod.BatchTransfer = .{
+            .sources = sources,
+            .dest_dir = dest,
+            .cut = !is_copy,
         };
+        const task: worker_mod.Task = if (is_copy) .{ .copy_batch = transfer } else .{ .move_batch = transfer };
+        self.worker.submitOp(.{ .id = self.nextId(), .task = task }) catch {};
     }
 
-    fn enqueueSelectedPaths(self: *App, comptime kind: enum { trash_batch, delete_permanent_batch }) void {
+    fn enqueueSelectedPaths(self: *App, comptime kind: enum { trash_batch, delete_permanent_batch, duplicate_batch }) void {
         const indices = self.state.selection.ordered(self.gpa, self.state.entries.visible.items) catch return;
         defer self.gpa.free(indices);
         if (indices.len == 0) return;
@@ -498,10 +582,9 @@ const App = struct {
         const task: worker_mod.Task = switch (kind) {
             .trash_batch => .{ .trash_batch = .{ .paths = paths } },
             .delete_permanent_batch => .{ .delete_permanent_batch = .{ .paths = paths } },
+            .duplicate_batch => .{ .duplicate_batch = .{ .paths = paths } },
         };
-        _ = self.worker.enqueueOp(self.nextId(), 0, null, task) catch {
-            self.gpa.free(paths);
-        };
+        self.worker.submitOp(.{ .id = self.nextId(), .task = task }) catch {};
     }
 
     fn enqueueSelectedTrashIds(self: *App, comptime kind: enum { restore_batch, delete_trash_batch }) void {
@@ -523,31 +606,41 @@ const App = struct {
             .restore_batch => .{ .restore_batch = .{ .paths = ids } },
             .delete_trash_batch => .{ .delete_trash_batch = .{ .paths = ids } },
         };
-        _ = self.worker.enqueueOp(self.nextId(), 0, null, task) catch {
-            self.gpa.free(ids);
-        };
+        self.worker.submitOp(.{ .id = self.nextId(), .task = task }) catch {};
     }
 
     fn requestScan(self: *App) void {
         self.listing_generation +%= 1;
         self.state.loading = true;
         if (self.state.isTrash()) {
-            _ = self.worker.enqueueBrowse(self.nextId(), self.listing_generation, .{ .list_trash = {} }) catch {};
+            self.worker.submitBrowse(.{
+                .id = self.nextId(),
+                .generation = self.listing_generation,
+                .task = .{ .list_trash = {} },
+            });
         } else {
-            _ = self.worker.enqueueBrowse(self.nextId(), self.listing_generation, .{
-                .scan = .{
-                    .path = self.state.location.path,
-                    .sort = self.state.sort,
-                    .descending = self.state.descending,
-                    .show_hidden = true,
+            self.worker.submitBrowse(.{
+                .id = self.nextId(),
+                .generation = self.listing_generation,
+                .task = .{
+                    .scan = .{
+                        .path = self.state.location.path,
+                        .sort = self.state.sort,
+                        .descending = self.state.descending,
+                        .show_hidden = true,
+                    },
                 },
-            }) catch {};
+            });
             if (self.state.trash_count == null) self.requestTrashCount();
         }
     }
 
     fn requestTrashCount(self: *App) void {
-        _ = self.worker.enqueueBrowse(self.nextId(), self.listing_generation, .{ .list_trash = {} }) catch {};
+        self.worker.submitBrowse(.{
+            .id = self.nextId(),
+            .generation = self.listing_generation,
+            .task = .{ .list_trash = {} },
+        });
     }
 
     fn warmIcons(self: *App) void {
@@ -564,6 +657,19 @@ const App = struct {
         const dir = self.config_dir orelse return;
         self.state.bookmarks.saveToDir(self.io, dir) catch |err| {
             std.log.warn("Failed to save bookmarks: {s}", .{@errorName(err)});
+        };
+    }
+
+    fn persistPreferences(self: *App) void {
+        const dir = self.config_dir orelse return;
+        const prefs: settings_mod.Preferences = .{
+            .view_mode = self.state.view_mode,
+            .sort = self.state.sort,
+            .descending = self.state.descending,
+            .show_hidden = self.state.show_hidden,
+        };
+        prefs.saveToDir(self.gpa, self.io, dir) catch |err| {
+            std.log.warn("Failed to save preferences: {s}", .{@errorName(err)});
         };
     }
 
@@ -602,5 +708,10 @@ fn iconScale(scale: f32) u32 {
 fn wakeFromBg(ctx: ?*anyopaque) void {
     const ptr = ctx orelse return;
     const waker: *const views.Waker = @ptrCast(@alignCast(ptr));
+    waker.wake();
+}
+
+fn wakeAppearance(ctx: *anyopaque) void {
+    const waker: *const views.Waker = @ptrCast(@alignCast(ctx));
     waker.wake();
 }
