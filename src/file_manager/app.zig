@@ -152,13 +152,15 @@ const App = struct {
         });
         errdefer app.view.deinit();
 
-        var start_loc = loc.Location.local(home);
+        var start_owned = try loc.OwnedLocation.fromLocal(home);
         const args = init.minimal.args.toSlice(init.arena.allocator()) catch &.{};
         if (args.len >= 2) {
-            if (loc.parseUserInput(args[1], home, home)) |parsed| {
-                start_loc = parsed;
+            var parse_buf: [std.fs.max_path_bytes]u8 = undefined;
+            if (loc.parseUserInput(args[1], start_owned.asLocation(), home, &parse_buf)) |parsed| {
+                start_owned = parsed;
             } else |_| {}
         }
+        const start_loc = start_owned.asLocation();
 
         try app.state.location.set(start_loc);
         app.state.history.push(gpa, start_loc) catch {};
@@ -170,7 +172,6 @@ const App = struct {
     }
 
     fn destroy(self: *App) void {
-        if (self.manager.hasView(self.view)) self.view.deinit();
         self.manager.deinit();
         if (self.subscriber) |sub| sub.destroy();
         if (self.watcher) |w| w.destroy();
@@ -363,12 +364,13 @@ const App = struct {
         switch (act) {
             .navigate => |path| self.navigateTo(loc.Location.local(path.slice()), true),
             .navigate_input => |raw| {
-                const parsed = loc.parseUserInput(raw, self.state.home.slice(), self.state.location.path.slice()) catch |err| {
+                var parse_buf: [std.fs.max_path_bytes]u8 = undefined;
+                const parsed = loc.parseUserInput(raw, self.state.currentLocation(), self.state.home.slice(), &parse_buf) catch |err| {
                     self.notifyError(err);
                     return;
                 };
                 self.state.address_edit.cancel();
-                self.navigateTo(parsed, true);
+                self.navigateTo(parsed.asLocation(), true);
             },
             .open => |idx| self.openEntry(idx),
             .open_with => |ow| {
@@ -494,7 +496,7 @@ const App = struct {
             },
             .copy_path => |idx| {
                 if (idx < self.state.entries.items.items.len) {
-                    dvui.clipboardTextSet(self.state.entries.items.items[idx].path) catch {};
+                    dvui.clipboardTextSet(self.state.entries.items.items[idx].path);
                     self.state.notify(self.nowMs(), "已复制路径");
                 }
             },
@@ -699,7 +701,7 @@ const App = struct {
         const limit = @min(self.state.entries.visible.items.len, 64);
         for (self.state.entries.visible.items[0..limit]) |idx| {
             const entry = &self.state.entries.items.items[idx];
-            _ = self.icon_service.request(layout.iconKey(entry, logical, scale)) catch {};
+            _ = self.icon_service.get(layout.iconKey(entry, logical, scale));
         }
     }
 
@@ -751,8 +753,7 @@ const App = struct {
 };
 
 fn iconScale(scale: f32) u32 {
-    const rounded = @round(@max(1.0, scale));
-    return @intFromFloat(rounded);
+    return @intFromFloat(@ceil(std.math.clamp(scale, 1.0, 8.0)));
 }
 
 fn wakeFromBg(ctx: ?*anyopaque) void {

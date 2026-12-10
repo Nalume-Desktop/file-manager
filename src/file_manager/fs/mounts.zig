@@ -192,9 +192,24 @@ pub fn freeVolumes(alloc: std.mem.Allocator, volumes: []Volume) void {
 }
 
 pub fn discover(alloc: std.mem.Allocator, io: std.Io) ![]Volume {
-    const content = try std.Io.Dir.cwd().readFileAlloc(io, "/proc/self/mounts", alloc, .limited(512 * 1024));
-    defer alloc.free(content);
-    return parseMounts(alloc, content, queryStatvfs);
+    const file = try std.Io.Dir.cwd().openFile(io, "/proc/self/mounts", .{});
+    defer file.close(io);
+
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(alloc);
+
+    var chunk: [4096]u8 = undefined;
+    const max_bytes: usize = 512 * 1024;
+    while (buf.items.len < max_bytes) {
+        const n = file.readStreaming(io, &.{&chunk}) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => return err,
+        };
+        if (n == 0) break;
+        const keep = @min(n, max_bytes - buf.items.len);
+        try buf.appendSlice(alloc, chunk[0..keep]);
+    }
+    return parseMounts(alloc, buf.items, queryStatvfs);
 }
 
 test "parseMounts filters virtual filesystems, unescapes spaces, and deduplicates devices" {
@@ -219,4 +234,10 @@ test "parseMounts filters virtual filesystems, unescapes spaces, and deduplicate
     try std.testing.expectEqualStrings("USB Drive", vols[1].label);
     try std.testing.expectEqualStrings("/media/USB Drive", vols[1].mount_point);
     try std.testing.expect(vols[1].removable);
+}
+
+test "discover reads procfs mounts via streaming" {
+    const vols = try discover(std.testing.allocator, std.testing.io);
+    defer freeVolumes(std.testing.allocator, vols);
+    try std.testing.expect(vols.len > 0);
 }

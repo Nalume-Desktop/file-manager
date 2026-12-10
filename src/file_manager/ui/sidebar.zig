@@ -44,7 +44,7 @@ fn renderFavoritesSection(state: *browser.State, action: *?layout.Action) void {
             .expand = .horizontal,
             .min_size_content = .{ .h = 26 },
             .max_size_content = .height(26),
-            .padding = .{ .x = 8, .w = 4 },
+            .padding = .{ .x = 10, .w = 4 },
             .margin = .{ .h = 2 },
             .role = .none,
         });
@@ -232,7 +232,7 @@ fn renderTrashEntry(state: *browser.State, action: *?layout.Action) void {
         .min_size_content = .{ .h = 34 },
         .max_size_content = .height(34),
         .padding = .{ .x = 10, .w = 10 },
-        .margin = .{ .h = 1 },
+        .margin = .{},
         .border = if (dragging_entries) .all(1) else .{},
         .color_border = .{ .color = C.danger },
         .corners = .all(radii.control),
@@ -385,6 +385,7 @@ fn volumeRow(vol: vol_mod.Volume, selected: bool, id: usize) bool {
             dvui.labelNoFmt(@src(), vol.label, .{ .ellipsize = true, .align_y = 0.5 }, .{
                 .id_extra = id,
                 .expand = .horizontal,
+                .gravity_y = 0.5,
                 .font = Theme.font(.caption).withWeight(if (selected) .bold else .normal),
                 .color_text = .{ .color = if (selected) C.accent else C.text },
                 .padding = .{},
@@ -474,6 +475,7 @@ fn bookmarkRow(bm: bm_mod.Bookmark, selected: bool, drag_hover: bool, id: usize,
         dvui.labelNoFmt(@src(), bm.label, .{ .ellipsize = true, .align_y = 0.5 }, .{
             .id_extra = id,
             .expand = .horizontal,
+            .gravity_y = 0.5,
             .font = Theme.font(.control).withWeight(if (selected) .bold else .normal),
             .color_text = .{ .color = if (selected) C.accent else C.text },
             .padding = .{},
@@ -499,11 +501,19 @@ fn bookmarkIcon(kind: bm_mod.IconKind) []const u8 {
 }
 
 fn sectionLabel(src: std.builtin.SourceLocation, label: []const u8, id: usize) void {
-    Components.text(src, label, C.muted, .{
+    var hdr = dvui.box(src, .{ .dir = .horizontal }, .{
         .id_extra = id,
+        .expand = .horizontal,
         .min_size_content = .{ .h = 22 },
-        .padding = .{ .x = 8, .w = 8 },
-        .margin = .{ .h = 2 },
+        .max_size_content = .height(22),
+        .padding = .{ .x = 10, .w = 10 },
+        .margin = .{ .h = 4 },
+        .role = .none,
+    });
+    defer hdr.deinit();
+    Components.text(src, label, C.muted, .{
+        .id_extra = id + 1,
+        .gravity_y = 0.5,
         .font = Theme.font(.caption).withWeight(.bold),
     });
 }

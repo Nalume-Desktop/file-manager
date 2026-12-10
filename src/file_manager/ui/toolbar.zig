@@ -91,6 +91,10 @@ fn renderSearchBox(state: *browser.State) void {
     });
     defer box.deinit();
 
+    const font = Theme.font(.control);
+    const line_h = font.textHeight();
+    const pad_y = @max(2.0, @floor((layout.Metrics.toolbar_height - 2.0 - line_h) / 2.0));
+
     var data: dvui.WidgetData = undefined;
     const res = Components.textEntry(@src(), .{
         .buffer = &state.search_buffer,
@@ -98,11 +102,12 @@ fn renderSearchBox(state: *browser.State) void {
     }, .{
         .id_extra = 221,
         .data_out = &data,
-        .expand = .both,
-        .min_size_content = .{ .h = layout.Metrics.toolbar_height },
-        .max_size_content = .height(layout.Metrics.toolbar_height),
-        .padding = .{ .x = 10, .y = 5, .w = 10, .h = 5 },
-        .font = Theme.font(.control),
+        .expand = .horizontal,
+        .gravity_y = 0.5,
+        .min_size_content = .{ .h = line_h },
+        .padding = .{ .x = 10, .y = pad_y, .w = 10, .h = pad_y },
+        .margin = .{},
+        .font = font,
         .label = .{ .text = "搜索框" },
         .tag = "fm-search-input",
     });

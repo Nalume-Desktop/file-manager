@@ -192,7 +192,7 @@ pub fn renderDivider(src: std.builtin.SourceLocation, id: usize) void {
     var wrap = dvui.box(src, .{ .dir = .vertical }, .{
         .id_extra = id,
         .expand = .horizontal,
-        .padding = .{ .y = 4 },
+        .padding = .{ .y = 6, .h = 6 },
         .margin = .{},
         .role = .none,
     });

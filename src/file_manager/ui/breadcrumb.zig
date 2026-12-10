@@ -55,6 +55,10 @@ fn renderEditMode(state: *browser.State, action: *?layout.Action) void {
     });
     defer slot.deinit();
 
+    const font = Theme.font(.control);
+    const line_h = font.textHeight();
+    const pad_y = @max(2.0, @floor((layout.Metrics.toolbar_height - 2.0 - line_h) / 2.0));
+
     var entry_data: dvui.WidgetData = undefined;
     const res = Components.textEntry(@src(), .{
         .buffer = &state.address_edit.buffer,
@@ -63,15 +67,16 @@ fn renderEditMode(state: *browser.State, action: *?layout.Action) void {
         .id_extra = 301,
         .data_out = &entry_data,
         .expand = .horizontal,
-        .min_size_content = .{ .h = layout.Metrics.toolbar_height },
-        .max_size_content = .height(layout.Metrics.toolbar_height),
-        .padding = .{ .x = 10, .y = 5, .w = 10, .h = 5 },
+        .gravity_y = 0.5,
+        .min_size_content = .{ .h = line_h },
+        .padding = .{ .x = 10, .y = pad_y, .w = 10, .h = pad_y },
+        .margin = .{},
         .border = .all(1),
         .color_border = .{ .color = C.accent },
         .corners = .all(radii.control),
         .background = true,
         .color_fill = .{ .color = C.input },
-        .font = Theme.font(.control),
+        .font = font,
         .label = .{ .text = "路径输入框" },
         .tag = "fm-address-input",
     });
@@ -112,8 +117,8 @@ fn renderBreadcrumbMode(state: *browser.State, action: *?layout.Action) void {
         .id_extra = 310,
         .expand = .horizontal,
         .gravity_y = 0.5,
-        .min_size_content = .{ .h = layout.Metrics.toolbar_height },
-        .max_size_content = .height(layout.Metrics.toolbar_height),
+        .min_size_content = .{ .h = layout.Metrics.toolbar_height - 2 },
+        .max_size_content = .height(layout.Metrics.toolbar_height - 2),
         .padding = .{ .x = 6, .w = 6 },
         .margin = .{ .x = 8, .w = 8 },
         .background = true,

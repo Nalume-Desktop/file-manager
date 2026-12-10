@@ -212,7 +212,7 @@ fn renderGrid(
         {
             defer tile.deinit();
             const icon_alpha: f32 = if (is_cut) 0.45 else 1.0;
-            fileIcon(frame, item, @intFromFloat(layout.Metrics.grid_icon_size), 2000 + entry_index, true, icon_alpha);
+            fileIcon(frame, item, @intFromFloat(layout.Metrics.grid_icon_size), 2000 + entry_index, true, 0, icon_alpha);
 
             var label_wrap = dvui.box(@src(), .{ .dir = .horizontal }, .{
                 .id_extra = 3000 + entry_index,
@@ -305,7 +305,7 @@ fn renderList(
                     .role = .none,
                 });
                 defer icon_cell.deinit();
-                fileIcon(frame, item, @intFromFloat(layout.Metrics.list_icon_size), 7000 + entry_index, true, alpha);
+                fileIcon(frame, item, @intFromFloat(layout.Metrics.list_icon_size), 7000 + entry_index, true, 0.5, alpha);
             }
 
             // Column 2: Name
@@ -463,7 +463,7 @@ fn renderTrashList(
                     .role = .none,
                 });
                 defer icon_cell.deinit();
-                fileIcon(frame, item, @intFromFloat(layout.Metrics.list_icon_size), 14000 + entry_index, true, 1.0);
+                fileIcon(frame, item, @intFromFloat(layout.Metrics.list_icon_size), 14000 + entry_index, true, 0.5, 1.0);
             }
 
             dvui.labelNoFmt(@src(), item.name, .{ .ellipsize = true, .align_y = 0.5 }, .{
@@ -735,22 +735,42 @@ fn beginEntriesDrag(state: *browser.State) void {
     }
 }
 
-fn fileIcon(frame: layout.Frame, item: *const browser.Entry, logical: u32, id: usize, center: bool, alpha: f32) void {
+fn aspectFitRect(bounds: dvui.RectScale, width: u32, height: u32) dvui.RectScale {
+    if (width == 0 or height == 0 or bounds.r.empty()) return bounds;
+    const w: f32 = @floatFromInt(width);
+    const h: f32 = @floatFromInt(height);
+    const scale = @min(bounds.r.w / w, bounds.r.h / h);
+    const out_w = @round(w * scale);
+    const out_h = @round(h * scale);
+    return .{
+        .s = bounds.s,
+        .r = .{
+            .x = @round(bounds.r.x + (bounds.r.w - out_w) / 2.0),
+            .y = @round(bounds.r.y + (bounds.r.h - out_h) / 2.0),
+            .w = out_w,
+            .h = out_h,
+        },
+    };
+}
+
+fn fileIcon(frame: layout.Frame, item: *const browser.Entry, logical: u32, id: usize, center: bool, gravity_y: f32, alpha: f32) void {
     const size_f: f32 = @floatFromInt(logical);
     var slot = dvui.box(@src(), .{ .dir = .vertical }, .{
         .id_extra = id,
         .min_size_content = .{ .w = size_f, .h = size_f },
         .max_size_content = .{ .w = size_f, .h = size_f },
         .gravity_x = if (center) 0.5 else 0,
-        .gravity_y = 0.5,
+        .gravity_y = gravity_y,
         .padding = .{},
         .margin = .{},
         .role = .none,
     });
     defer slot.deinit();
 
-    const key = layout.iconKey(item, logical, frame.scale);
+    const win_scale: u32 = @intFromFloat(@ceil(std.math.clamp(dvui.windowNaturalScale(), 1.0, 8.0)));
+    const key = layout.iconKey(item, logical, @max(frame.scale, win_scale));
     if (frame.icons.get(key)) |image| {
+        const dest = aspectFitRect(slot.data().contentRectScale(), image.width, image.height);
         dvui.renderImage(.{
             .pixels = .{
                 .rgba = image.rgba,
@@ -758,7 +778,9 @@ fn fileIcon(frame: layout.Frame, item: *const browser.Entry, logical: u32, id: u
                 .height = image.height,
                 .invalidation = .bytes,
             },
-        }, slot.data().contentRectScale(), .{}) catch {};
+        }, dest, .{
+            .colormod = .{ .r = 255, .g = 255, .b = 255, .a = @intFromFloat(@round(std.math.clamp(alpha, 0.0, 1.0) * 255.0)) },
+        }) catch {};
         return;
     }
 
