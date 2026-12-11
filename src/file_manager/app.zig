@@ -15,6 +15,7 @@ const browser = @import("model/state.zig");
 const loc = @import("model/location.zig");
 const settings_mod = @import("model/settings.zig");
 const mounts = @import("fs/mounts.zig");
+const apps_mod = @import("fs/apps.zig");
 const worker_mod = @import("fs/worker.zig");
 const vol_worker_mod = @import("fs/volume_worker.zig");
 const watcher_mod = @import("fs/watcher.zig");
@@ -60,6 +61,11 @@ const App = struct {
     subscriber: ?*Subscriber = null,
     appearance_path: ?[]u8 = null,
     config_dir: ?[]u8 = null,
+    xdg_data_home: ?[]u8 = null,
+    xdg_data_dirs: ?[]u8 = null,
+    locale: ?[]u8 = null,
+    app_catalog: apps_mod.AppCatalog,
+    apps_loaded: bool = false,
     appearance: Appearance = .{},
     listing_scroll: dvui.ScrollInfo = .{ .vertical = .auto, .horizontal = .none },
     watcher_dirty_since: ?u64 = null,
@@ -78,9 +84,11 @@ const App = struct {
             .io = init.io,
             .manager = try views.Manager.connect(gpa, init.io, null),
             .waker = undefined,
+            .app_catalog = apps_mod.AppCatalog.init(gpa),
             .state = browser.State.init(gpa),
         };
         errdefer app.manager.deinit();
+        errdefer app.app_catalog.deinit();
         errdefer app.state.deinit();
 
         app.waker = app.manager.waker();
@@ -111,6 +119,14 @@ const App = struct {
 
         const home = init.environ_map.get("HOME") orelse return error.HomeUnavailable;
         try app.state.home.set(home);
+        if (init.environ_map.get("XDG_DATA_HOME")) |v| app.xdg_data_home = try gpa.dupe(u8, v);
+        errdefer if (app.xdg_data_home) |p| gpa.free(p);
+        if (init.environ_map.get("XDG_DATA_DIRS")) |v| app.xdg_data_dirs = try gpa.dupe(u8, v);
+        errdefer if (app.xdg_data_dirs) |p| gpa.free(p);
+        if (init.environ_map.get("LC_ALL") orelse init.environ_map.get("LC_MESSAGES") orelse init.environ_map.get("LANG")) |v| {
+            app.locale = try gpa.dupe(u8, v);
+        }
+        errdefer if (app.locale) |p| gpa.free(p);
 
         app.worker = try worker_mod.Worker.create(gpa, init.io, .{
             .home = home,
@@ -183,6 +199,10 @@ const App = struct {
         self.vol_worker.destroy();
         self.worker.destroy();
         self.state.deinit();
+        self.app_catalog.deinit();
+        if (self.xdg_data_home) |p| self.gpa.free(p);
+        if (self.xdg_data_dirs) |p| self.gpa.free(p);
+        if (self.locale) |p| self.gpa.free(p);
         if (self.config_dir) |p| self.gpa.free(p);
         if (self.appearance_path) |p| self.gpa.free(p);
         self.gpa.destroy(self);
@@ -242,6 +262,11 @@ const App = struct {
         Theme.install(self.appearance.metrics.themeConfig(), !self.appearance.metrics.animation_enabled);
         self.fonts.applyTheme();
 
+        if (self.state.dialog.kind == .open_with and !self.apps_loaded) {
+            self.app_catalog.scanSystem(self.io, self.state.home.slice(), self.xdg_data_home, self.xdg_data_dirs, self.locale orelse "");
+            self.apps_loaded = true;
+        }
+
         const action = ui_root.render(&self.state, .{
             .icons = self.icon_service,
             .listing_scroll = &self.listing_scroll,
@@ -249,6 +274,7 @@ const App = struct {
             .now_ms = now,
             .font_message = self.fonts.status(),
             .op_progress = self.worker.progress(),
+            .apps = self.app_catalog.items.items,
         });
         try self.view.end();
 

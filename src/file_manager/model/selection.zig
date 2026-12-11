@@ -36,6 +36,12 @@ pub const Selection = struct {
         self.anchor = index;
     }
 
+    pub fn add(self: *Selection, index: usize) void {
+        self.set.put(self.allocator, index, {}) catch return;
+        self.primary = index;
+        if (self.anchor == null) self.anchor = index;
+    }
+
     pub fn toggle(self: *Selection, index: usize) void {
         if (self.set.remove(index)) {
             if (self.primary == index) {

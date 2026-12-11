@@ -67,6 +67,18 @@ pub const MenuState = struct {
     at: [2]f32 = .{ 0, 0 },
     target_index: usize = 0,
     bookmark_id: u64 = 0,
+    just_opened: bool = false,
+
+    pub fn open(self: *MenuState, kind: MenuKind, at: [2]f32) void {
+        self.kind = kind;
+        self.at = at;
+        self.just_opened = true;
+    }
+
+    pub fn close(self: *MenuState) void {
+        self.kind = .none;
+        self.just_opened = false;
+    }
 };
 
 pub const DialogKind = enum {
@@ -108,6 +120,9 @@ pub const Dialog = struct {
     buffer: [512]u8 = @splat(0),
     properties: Properties = .{},
     needs_focus: bool = false,
+    open_with_selected: ?usize = null,
+    open_with_last_click_idx: ?usize = null,
+    open_with_last_click_ms: u64 = 0,
 
     pub fn deinit(self: *Dialog, gpa: std.mem.Allocator) void {
         self.target_paths.deinit(gpa);
@@ -122,6 +137,9 @@ pub const Dialog = struct {
         self.bookmark_id = 0;
         @memset(&self.buffer, 0);
         self.needs_focus = false;
+        self.open_with_selected = null;
+        self.open_with_last_click_idx = null;
+        self.open_with_last_click_ms = 0;
     }
 
     pub fn setPrefill(self: *Dialog, text: []const u8) void {
@@ -161,16 +179,23 @@ pub const AddressEdit = struct {
     }
 };
 
-pub const DragKind = enum { none, entries, bookmark };
+pub const DragKind = enum { none, pending_entries, entries, pending_bookmark, bookmark };
 
 pub const DragState = struct {
     kind: DragKind = .none,
     bookmark_id: u64 = 0,
+    bookmark_label: Text = .{},
+    start_x: f32 = 0,
+    start_y: f32 = 0,
     label: Text = .{},
     count: usize = 0,
     has_directory: bool = false,
     first_dir_path: Text = .{},
     copy_mode: bool = false,
+
+    pub fn isActive(self: *const DragState) bool {
+        return self.kind == .entries or self.kind == .bookmark;
+    }
 
     pub fn clear(self: *DragState) void {
         self.* = .{};
@@ -235,6 +260,7 @@ pub const State = struct {
     trash_count: ?usize = null,
     last_click_ms: u64 = 0,
     last_click_index: usize = 0,
+    pending_single_select: ?usize = null,
     type_ahead_buf: [64]u8 = @splat(0),
     type_ahead_len: usize = 0,
     type_ahead_ms: u64 = 0,

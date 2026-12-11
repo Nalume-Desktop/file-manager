@@ -37,9 +37,10 @@ pub fn render(state: *browser.State, frame: layout.Frame) ?layout.Action {
     }
 
     menus.render(state, &action);
-    dialogs.render(state, &action);
+    dialogs.render(state, frame, &action);
     renderDragBadge(state);
     handleGlobalRelease(state);
+    handleMouseNavigation(state, &action);
     keyboard(state, frame, &action);
 
     return action;
@@ -250,7 +251,7 @@ fn renderStatus(state: *browser.State, frame: layout.Frame) void {
 }
 
 fn renderDragBadge(state: *browser.State) void {
-    if (state.drag.kind == .none) return;
+    if (!state.drag.isActive()) return;
     const nat = dvui.currentWindow().mouse_pt.toNatural();
     var rect: dvui.Rect = .{ .x = nat.x + 14, .y = nat.y + 14, .w = 210, .h = 30 };
     var float = dvui.floatingWindow(@src(), .{
@@ -274,7 +275,7 @@ fn renderDragBadge(state: *browser.State) void {
     const prefix: []const u8 = switch (state.drag.kind) {
         .bookmark => "排序: ",
         .entries => if (state.drag.copy_mode) "复制: " else "移动: ",
-        .none => "",
+        else => "",
     };
     const text_str = std.fmt.bufPrint(&buf, "{s}{s}", .{ prefix, state.drag.label.slice() }) catch state.drag.label.slice();
     Components.text(@src(), text_str, C.text, .{
@@ -285,16 +286,39 @@ fn renderDragBadge(state: *browser.State) void {
 }
 
 fn handleGlobalRelease(state: *browser.State) void {
-    if (state.drag.kind == .none and !state.marquee.active) return;
+    if (state.drag.kind == .none and !state.marquee.active and state.pending_single_select == null) return;
     for (dvui.events()) |event| {
         if (event.evt == .mouse and event.evt.mouse.action == .release and event.evt.mouse.button == .left) {
+            state.pending_single_select = null;
             if (state.drag.kind != .none) {
                 state.drag.clear();
-                dvui.dragEnd();
             }
             if (state.marquee.active) {
                 state.marquee.clear();
             }
+            return;
+        }
+    }
+}
+
+fn handleMouseNavigation(state: *browser.State, action: *?layout.Action) void {
+    if (state.dialog.kind != .none) return;
+    for (dvui.events()) |*event| {
+        if (event.handled or event.evt != .mouse) continue;
+        const mouse = event.evt.mouse;
+        if (mouse.action != .press) continue;
+        if (mouse.button == .four) {
+            state.menu.close();
+            if (state.address_edit.active) state.address_edit.cancel();
+            if (state.history.canBack()) action.* = .back;
+            event.handled = true;
+            return;
+        }
+        if (mouse.button == .five) {
+            state.menu.close();
+            if (state.address_edit.active) state.address_edit.cancel();
+            if (state.history.canForward()) action.* = .forward;
+            event.handled = true;
             return;
         }
     }
@@ -382,9 +406,13 @@ fn keyboard(state: *browser.State, frame: layout.Frame, action: *?layout.Action)
     for (dvui.events()) |*event| {
         if (event.handled) continue;
         if (event.evt == .text and event.evt.text.action == .value) {
+            const win_mods = dvui.currentWindow().modifiers;
+            if (win_mods.control() or win_mods.alt()) continue;
             const txt = event.evt.text.action.value.txt;
             if (txt.len > 0 and txt[0] >= 0x20) {
-                _ = state.pushTypeAhead(frame.now_ms, txt);
+                if (state.pushTypeAhead(frame.now_ms, txt)) {
+                    ensurePrimaryVisible(state, frame);
+                }
                 event.handled = true;
                 return;
             }
@@ -395,6 +423,79 @@ fn keyboard(state: *browser.State, frame: layout.Frame, action: *?layout.Action)
         const ctrl = key.mod.control();
         const shift = key.mod.shift();
         const alt = key.mod.alt();
+
+        if (key.code == .escape) {
+            if (state.drag.kind != .none) {
+                state.drag.clear();
+                event.handled = true;
+                return;
+            }
+            if (state.marquee.active) {
+                state.marquee.clear();
+                event.handled = true;
+                return;
+            }
+            if (state.search_open) {
+                state.search_open = false;
+                state.setQuery("");
+                event.handled = true;
+                return;
+            }
+            if (state.selection.count() > 0) {
+                state.selection.clear();
+                event.handled = true;
+                return;
+            }
+            continue;
+        }
+        if (ctrl and shift and key.code == .c and !state.isTrash()) {
+            if (state.selection.primary) |idx| {
+                action.* = .{ .copy_path = idx };
+                event.handled = true;
+                return;
+            }
+        }
+        if (ctrl and key.code == .one) {
+            action.* = .{ .set_view_mode = .grid };
+            event.handled = true;
+            return;
+        }
+        if (ctrl and key.code == .two) {
+            action.* = .{ .set_view_mode = .list };
+            event.handled = true;
+            return;
+        }
+        if (alt and key.code == .enter) {
+            if (state.selection.primary) |idx| {
+                action.* = .{ .properties = idx };
+                event.handled = true;
+                return;
+            }
+        }
+        if (key.code == .menu or (shift and key.code == .f10)) {
+            const win = dvui.windowRect();
+            const pos: [2]f32 = .{ @max(layout.Metrics.sidebar_width + 40, win.w * 0.4), @max(120, win.h * 0.35) };
+            if (state.selection.primary) |idx| {
+                state.menu.open(.item, pos);
+                state.menu.target_index = idx;
+            } else {
+                state.menu.open(.background, pos);
+            }
+            event.handled = true;
+            return;
+        }
+        if (ctrl and key.code == .space) {
+            if (state.selection.primary) |idx| {
+                state.selection.toggle(idx);
+                event.handled = true;
+                return;
+            } else if (state.entries.visible.items.len > 0) {
+                state.selection.selectSingle(state.entries.visible.items[0]);
+                ensurePrimaryVisible(state, frame);
+                event.handled = true;
+                return;
+            }
+        }
 
         if (ctrl and key.code == .t) {
             action.* = .new_tab;
@@ -505,12 +606,25 @@ fn keyboard(state: *browser.State, frame: layout.Frame, action: *?layout.Action)
             }
         }
         if (key.code == .home) {
-            jumpSelection(state, true, shift);
+            jumpSelection(state, frame, true, shift);
             event.handled = true;
             return;
         }
         if (key.code == .end) {
-            jumpSelection(state, false, shift);
+            jumpSelection(state, frame, false, shift);
+            event.handled = true;
+            return;
+        }
+        if (key.code == .page_up or key.code == .page_down) {
+            const cols: isize = if (state.view_mode == .grid) @intCast(@max(1, state.grid_columns)) else 1;
+            const row_h = if (state.view_mode == .grid)
+                layout.Metrics.tile_height + layout.Metrics.tile_gap
+            else
+                layout.Metrics.list_row_height + 1.0;
+            const vp_h = if (frame.listing_scroll.viewport.h > row_h) frame.listing_scroll.viewport.h else row_h * 8.0;
+            const page_rows: isize = @max(1, @as(isize, @intFromFloat(@floor(vp_h / row_h))));
+            const delta = if (key.code == .page_up) -(page_rows * cols) else page_rows * cols;
+            stepSelection(state, frame, delta, shift);
             event.handled = true;
             return;
         }
@@ -523,14 +637,36 @@ fn keyboard(state: *browser.State, frame: layout.Frame, action: *?layout.Action)
                 .down => cols,
                 else => 0,
             };
-            stepSelection(state, delta, shift);
+            stepSelection(state, frame, delta, shift);
             event.handled = true;
             return;
         }
     }
 }
 
-fn jumpSelection(state: *browser.State, to_start: bool, extend: bool) void {
+fn ensurePrimaryVisible(state: *const browser.State, frame: layout.Frame) void {
+    const primary = state.selection.primary orelse return;
+    const visible = state.entries.visible.items;
+    const pos = std.mem.indexOfScalar(usize, visible, primary) orelse return;
+    const vp_h = frame.listing_scroll.viewport.h;
+    if (vp_h <= 1.0) return;
+
+    const cols = if (state.view_mode == .grid) @max(1, state.grid_columns) else 1;
+    const row_h = if (state.view_mode == .grid)
+        layout.Metrics.tile_height + layout.Metrics.tile_gap
+    else
+        layout.Metrics.list_row_height + 1.0;
+    const row_top = @as(f32, @floatFromInt(pos / cols)) * row_h;
+    const row_bottom = row_top + row_h;
+
+    if (row_top < frame.listing_scroll.viewport.y) {
+        frame.listing_scroll.viewport.y = row_top;
+    } else if (row_bottom > frame.listing_scroll.viewport.y + vp_h) {
+        frame.listing_scroll.viewport.y = row_bottom - vp_h;
+    }
+}
+
+fn jumpSelection(state: *browser.State, frame: layout.Frame, to_start: bool, extend: bool) void {
     const visible = state.entries.visible.items;
     if (visible.len == 0) return;
     const target = if (to_start) visible[0] else visible[visible.len - 1];
@@ -539,9 +675,10 @@ fn jumpSelection(state: *browser.State, to_start: bool, extend: bool) void {
     } else {
         state.selection.selectSingle(target);
     }
+    ensurePrimaryVisible(state, frame);
 }
 
-fn stepSelection(state: *browser.State, delta: isize, extend: bool) void {
+fn stepSelection(state: *browser.State, frame: layout.Frame, delta: isize, extend: bool) void {
     const visible = state.entries.visible.items;
     if (visible.len == 0) return;
 
@@ -561,4 +698,5 @@ fn stepSelection(state: *browser.State, delta: isize, extend: bool) void {
     } else {
         state.selection.selectSingle(visible[next_pos]);
     }
+    ensurePrimaryVisible(state, frame);
 }

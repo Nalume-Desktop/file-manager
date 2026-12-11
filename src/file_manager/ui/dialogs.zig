@@ -2,39 +2,34 @@
 const std = @import("std");
 const dvui = @import("dvui");
 const Files = @import("file_operations");
+const icons = @import("system_icons");
 const Theme = @import("nalume_ui").theme;
 const Components = @import("nalume_ui").components;
 const browser = @import("../model/state.zig");
+const apps_mod = @import("../fs/apps.zig");
 const layout = @import("layout.zig");
 
 const C = &Theme.colors;
 const radii = &Theme.radii;
 
-pub fn render(state: *browser.State, action: *?layout.Action) void {
+pub fn render(state: *browser.State, frame: layout.Frame, action: *?layout.Action) void {
     if (state.dialog.kind == .none) return;
 
     const viewport = dvui.windowRect();
-    const width = @max(280.0, @min(440.0, viewport.w - 48.0));
-    const id = dvui.parentGet().extendId(@src(), 980);
-    const prev_h = if (dvui.minSizeGet(id)) |sz| sz.h else 180.0;
-    const height = @min(viewport.h - 40.0, prev_h);
-    var rect: dvui.Rect = .{
-        .x = viewport.x + (viewport.w - width) / 2.0,
-        .y = viewport.y + (viewport.h - height) / 2.0,
-        .w = width,
-        .h = height,
-    };
+    const max_w: f32 = if (state.dialog.kind == .open_with) 500.0 else 440.0;
+    const width = @max(300.0, @min(max_w, viewport.w - 48.0));
+    const max_h = @max(220.0, viewport.h - 48.0);
 
     var win = dvui.floatingWindow(@src(), .{
         .modal = true,
         .modal_alpha = 112,
-        .rect = &rect,
+        .center_on = viewport,
         .resize = .none,
         .window_avoid = .none,
     }, .{
-        .id_extra = 980,
-        .min_size_content = .width(width - 40),
-        .max_size_content = .width(width - 40),
+        .id_extra = 980 + @as(usize, @backingInt(state.dialog.kind)),
+        .min_size_content = .{ .w = width - 40 },
+        .max_size_content = .{ .w = width - 40, .h = max_h - 40 },
         .background = true,
         .color_fill = .{ .color = C.surface },
         .color_border = .{ .color = C.border },
@@ -57,7 +52,7 @@ pub fn render(state: *browser.State, action: *?layout.Action) void {
         .confirm_delete => renderConfirmDialog(state, action, "彻底删除", "此操作不可恢复，确定要彻底删除所选项目吗？", "彻底删除", .danger, if (state.isTrash()) .delete_trash_selected else .delete_permanent_selected),
         .confirm_empty => renderConfirmDialog(state, action, "清空回收站", "确定要永久清空回收站中的所有项目吗？", "清空回收站", .danger, .empty_trash),
         .properties => renderPropertiesDialog(state),
-        .open_with => renderOpenWithDialog(state, action),
+        .open_with => renderOpenWithDialog(state, frame, action),
         .rename_bookmark => renderRenameBookmarkDialog(state, action),
     }
 
@@ -80,6 +75,10 @@ fn renderTextInputDialog(
 ) void {
     Components.sectionTitle(@src(), title, .{ .id_extra = 981, .margin = .{ .h = 12 } });
 
+    const font = Theme.font(.control);
+    const line_h = font.textHeight();
+    const pad_y = @max(4.0, @floor((36.0 - 2.0 - line_h) / 2.0));
+
     var entry_data: dvui.WidgetData = undefined;
     const res = Components.textEntry(@src(), .{
         .buffer = &state.dialog.buffer,
@@ -88,10 +87,10 @@ fn renderTextInputDialog(
         .id_extra = 982,
         .data_out = &entry_data,
         .expand = .horizontal,
-        .min_size_content = .{ .h = 34 },
-        .padding = .{ .x = 10, .y = 6, .w = 10, .h = 6 },
+        .min_size_content = .{ .h = line_h },
+        .padding = .{ .x = 10, .y = pad_y, .w = 10, .h = pad_y },
         .margin = .{ .h = 16 },
-        .font = Theme.font(.control),
+        .font = font,
         .label = .{ .text = title },
         .tag = "fm-dialog-input",
     });
@@ -241,7 +240,7 @@ fn renderPropertiesDialog(state: *browser.State) void {
         .role = .none,
     });
     defer actions.deinit();
-    if (Components.button(@src(), "关闭", .{ .tone = .primary }, .{ .id_extra = 1002 })) {
+    if (Components.button(@src(), "确定", .{ .tone = .primary }, .{ .id_extra = 1002, .tag = "fm-dialog-ok-btn" })) {
         state.closeDialog();
     }
 }
@@ -274,28 +273,33 @@ fn propRow(id: usize, key: []const u8, val: []const u8) void {
     });
 }
 
-fn renderOpenWithDialog(state: *browser.State, action: *?layout.Action) void {
-    Components.sectionTitle(@src(), "打开方式", .{ .id_extra = 1010, .margin = .{ .h = 8 } });
-    const file_name = std.fs.path.basename(state.dialog.single_path.slice());
+fn renderOpenWithDialog(state: *browser.State, frame: layout.Frame, action: *?layout.Action) void {
+    Components.sectionTitle(@src(), "打开方式", .{ .id_extra = 1010, .margin = .{ .h = 6 } });
+    const file_path = state.dialog.single_path.slice();
+    const file_name = std.fs.path.basename(file_path);
     Components.text(@src(), file_name, C.muted, .{
         .id_extra = 1011,
         .margin = .{ .h = 10 },
         .font = Theme.font(.caption),
     });
 
+    const font = Theme.font(.control);
+    const line_h = font.textHeight();
+    const pad_y = @max(4.0, @floor((36.0 - 2.0 - line_h) / 2.0));
+
     var entry_data: dvui.WidgetData = undefined;
     const res = Components.textEntry(@src(), .{
         .buffer = &state.dialog.buffer,
-        .placeholder = "输入命令或应用名（如 code、mpv、firefox）",
+        .placeholder = "搜索已安装程序或输入命令（如 code、mpv）",
     }, .{
         .id_extra = 1012,
         .data_out = &entry_data,
         .expand = .horizontal,
-        .min_size_content = .{ .h = 34 },
-        .padding = .{ .x = 10, .y = 6, .w = 10, .h = 6 },
+        .min_size_content = .{ .h = line_h },
+        .padding = .{ .x = 10, .y = pad_y, .w = 10, .h = pad_y },
         .margin = .{ .h = 10 },
-        .font = Theme.font(.control),
-        .label = .{ .text = "应用命令" },
+        .font = font,
+        .label = .{ .text = "搜索应用或命令" },
         .tag = "fm-open-with-input",
     });
     if (state.dialog.needs_focus) {
@@ -303,56 +307,305 @@ fn renderOpenWithDialog(state: *browser.State, action: *?layout.Action) void {
         state.dialog.needs_focus = false;
     }
 
-    // Quick-pick presets
+    const query = std.mem.trim(u8, state.dialog.textSlice(), " \t\r\n");
+    const mime_hint = apps_mod.guessMimePrefix(file_path);
+
+    if (res.changed) {
+        state.dialog.open_with_selected = null;
+    }
+
+    var launch_exec: ?[]const u8 = null;
+    var matched_count: usize = 0;
+
+    // Scrollable installed-applications list (recommended MIME matches first).
     {
-        var presets = dvui.flexbox(@src(), .{ .justify_content = .start }, .{
+        var list_frame = dvui.box(@src(), .{ .dir = .vertical }, .{
             .id_extra = 1013,
             .expand = .horizontal,
+            .min_size_content = .{ .h = 220 },
+            .max_size_content = .height(220),
+            .padding = .all(4),
             .margin = .{ .h = 12 },
+            .background = true,
+            .color_fill = .{ .color = C.input },
+            .border = .all(1),
+            .color_border = .{ .color = C.border },
+            .corners = .all(radii.control),
             .role = .none,
         });
-        defer presets.deinit();
-        const apps = [_][]const u8{ "code", "gedit", "mpv", "firefox", "zathura", "gimp" };
-        for (apps, 0..) |app_cmd, idx| {
-            if (Components.button(@src(), app_cmd, .{ .tone = .neutral, .weight = .normal }, .{
-                .id_extra = 1020 + idx,
-                .min_size_content = .{ .h = 26 },
-                .padding = .{ .x = 10, .w = 10 },
-                .margin = .{ .w = 6, .h = 4 },
-            })) {
-                state.dialog.setPrefill(app_cmd);
+        defer list_frame.deinit();
+
+        var scroll = dvui.scrollArea(@src(), .{ .vertical = .auto, .horizontal = .none }, .{
+            .id_extra = 1014,
+            .expand = .both,
+            .padding = .{},
+            .margin = .{},
+            .background = false,
+            .role = .none,
+        });
+        defer scroll.deinit();
+
+        const icon_scale = @max(frame.scale, @as(u32, @intFromFloat(@ceil(std.math.clamp(dvui.windowNaturalScale(), 1.0, 8.0)))));
+
+        inline for (.{ true, false }) |want_recommended| {
+            for (frame.apps, 0..) |app, idx| {
+                const is_rec = apps_mod.appMatchesMimeHint(app, mime_hint);
+                if (is_rec != want_recommended) continue;
+                if (!matchesAppQuery(app, query)) continue;
+                matched_count += 1;
+
+                const is_selected = state.dialog.open_with_selected == idx;
+                if (openWithAppRow(frame, app, icon_scale, is_selected, is_rec, 1100 + idx)) {
+                    const is_double = state.dialog.open_with_last_click_idx == idx and
+                        frame.now_ms >= state.dialog.open_with_last_click_ms and
+                        frame.now_ms - state.dialog.open_with_last_click_ms < 400;
+                    state.dialog.open_with_selected = idx;
+                    state.dialog.open_with_last_click_idx = idx;
+                    state.dialog.open_with_last_click_ms = frame.now_ms;
+                    if (is_double) {
+                        launch_exec = app.exec_bin;
+                    }
+                }
             }
+        }
+
+        if (matched_count == 0) {
+            const empty_msg = if (frame.apps.len == 0)
+                "未检测到已安装应用，可输入命令并点击「作为命令启动」"
+            else
+                "未找到匹配的应用，可直接点击下方「作为命令启动」";
+            Components.text(@src(), empty_msg, C.muted, .{
+                .id_extra = 1015,
+                .gravity_x = 0.5,
+                .gravity_y = 0.5,
+                .padding = .all(16),
+                .font = Theme.font(.caption),
+            });
         }
     }
 
-    const cmd_slice = std.mem.trim(u8, state.dialog.textSlice(), " \t\r\n");
-    const valid = cmd_slice.len > 0;
-    var submit = res.enter_pressed and valid;
+    const selected_app_exec: ?[]const u8 = if (state.dialog.open_with_selected) |sel_idx|
+        (if (sel_idx < frame.apps.len) frame.apps[sel_idx].exec_bin else null)
+    else
+        null;
 
-    var actions = dvui.box(@src(), .{ .dir = .horizontal }, .{
-        .id_extra = 1030,
-        .gravity_x = 1,
+    if (res.enter_pressed) {
+        if (selected_app_exec) |exec| {
+            launch_exec = exec;
+        } else if (query.len > 0) {
+            launch_exec = query;
+        }
+    }
+
+    {
+        var actions = dvui.box(@src(), .{ .dir = .horizontal }, .{
+            .id_extra = 1030,
+            .expand = .horizontal,
+            .role = .none,
+        });
+        defer actions.deinit();
+
+        if (Components.button(@src(), "作为命令启动", .{
+            .icon = dvui.entypo.code,
+            .tone = .neutral,
+            .enabled = query.len > 0,
+        }, .{
+            .id_extra = 1033,
+            .tag = "fm-open-with-cmd-btn",
+        })) {
+            launch_exec = query;
+        }
+
+        var spacer = dvui.box(@src(), .{}, .{
+            .id_extra = 1034,
+            .expand = .horizontal,
+            .role = .none,
+        });
+        spacer.deinit();
+
+        if (Components.button(@src(), "取消", .{ .tone = .neutral }, .{ .id_extra = 1031, .margin = .{ .w = 8 } })) {
+            state.closeDialog();
+            return;
+        }
+        const can_open = selected_app_exec != null or query.len > 0;
+        if (Components.button(@src(), "打开", .{ .tone = .primary, .enabled = can_open }, .{ .id_extra = 1032 })) {
+            launch_exec = selected_app_exec orelse query;
+        }
+    }
+
+    if (launch_exec) |exec_str| {
+        if (exec_str.len > 0) {
+            if (Files.Text.init(exec_str)) |exec| {
+                action.* = .{ .open_with = .{ .path = state.dialog.single_path, .executable = exec } };
+            } else |_| {}
+            state.closeDialog();
+        }
+    }
+}
+
+fn openWithAppRow(
+    frame: layout.Frame,
+    app: apps_mod.AppInfo,
+    icon_scale: u32,
+    selected: bool,
+    recommended: bool,
+    id: usize,
+) bool {
+    var btn: dvui.ButtonWidget = undefined;
+    btn.init(@src(), .{}, .{
+        .id_extra = id,
+        .label = .{ .text = app.name },
+        .expand = .horizontal,
+        .min_size_content = .{ .h = 34 },
+        .max_size_content = .height(34),
+        .padding = .{ .x = 10, .w = 10 },
+        .margin = .{ .h = 2 },
+        .border = .{},
+        .corners = .all(radii.control),
+        .background = true,
+        .color_fill = .{ .color = if (selected) C.selected else C.input },
+        .color_fill_hover = .{ .color = if (selected) C.selected else C.raised },
+        .color_fill_press = .{ .color = C.selected },
         .role = .none,
     });
-    defer actions.deinit();
-    if (Components.button(@src(), "取消", .{ .tone = .neutral }, .{ .id_extra = 1031, .margin = .{ .w = 8 } })) {
-        state.closeDialog();
-        return;
-    }
-    if (Components.button(@src(), "打开", .{ .tone = .primary, .enabled = valid }, .{ .id_extra = 1032 })) {
-        submit = true;
+    defer btn.deinit();
+    btn.processEvents();
+    btn.drawBackground();
+
+    var row = dvui.box(@src(), .{ .dir = .horizontal }, .{
+        .id_extra = id,
+        .expand = .both,
+        .gravity_y = 0.5,
+        .padding = .{},
+        .margin = .{},
+        .role = .none,
+    });
+    defer row.deinit();
+
+    renderAppIcon(frame, app, icon_scale, id + 40000);
+
+    dvui.labelNoFmt(@src(), app.name, .{ .ellipsize = true, .align_y = 0.5 }, .{
+        .id_extra = id,
+        .expand = .horizontal,
+        .gravity_y = 0.5,
+        .padding = .{},
+        .margin = .{ .w = 8 },
+        .font = Theme.font(.control),
+        .color_text = .{ .color = if (selected) C.accent else C.text },
+    });
+
+    if (recommended) {
+        Components.text(@src(), "推荐", C.accent, .{
+            .id_extra = id + 50000,
+            .gravity_y = 0.5,
+            .margin = .{ .w = 8 },
+            .font = Theme.font(.caption),
+        });
     }
 
-    if (submit) {
-        if (Files.Text.init(cmd_slice)) |exec| {
-            action.* = .{ .open_with = .{ .path = state.dialog.single_path, .executable = exec } };
-        } else |_| {}
-        state.closeDialog();
+    const bin_name = std.fs.path.basename(app.exec_bin);
+    dvui.labelNoFmt(@src(), bin_name, .{ .ellipsize = true, .align_x = 1.0, .align_y = 0.5 }, .{
+        .id_extra = id + 60000,
+        .max_size_content = .width(130),
+        .gravity_y = 0.5,
+        .padding = .{},
+        .margin = .{},
+        .font = Theme.font(.caption),
+        .color_text = .{ .color = C.muted },
+    });
+
+    return btn.clicked();
+}
+
+fn renderAppIcon(frame: layout.Frame, app: apps_mod.AppInfo, scale: u32, id: usize) void {
+    const logical: u32 = 20;
+    const size_f: f32 = @floatFromInt(logical);
+    var slot = dvui.box(@src(), .{ .dir = .vertical }, .{
+        .id_extra = id,
+        .min_size_content = .{ .w = size_f, .h = size_f },
+        .max_size_content = .{ .w = size_f, .h = size_f },
+        .gravity_y = 0.5,
+        .padding = .{},
+        .margin = .{ .w = 10 },
+        .role = .none,
+    });
+    defer slot.deinit();
+
+    const key: icons.Key = .{
+        .path = icons.Text.init(app.desktop_path) catch .{},
+        .desktop_icon = icons.Text.init(app.icon) catch .{},
+        .desktop_launcher = true,
+        .kind = .file,
+        .logical_size = logical,
+        .scale = scale,
+    };
+
+    if (frame.icons.get(key)) |image| {
+        const bounds = slot.data().contentRectScale();
+        const dest = aspectFitIconRect(bounds, image.width, image.height);
+        dvui.renderImage(.{
+            .pixels = .{
+                .rgba = image.rgba,
+                .width = image.width,
+                .height = image.height,
+                .invalidation = .bytes,
+            },
+        }, dest, .{}) catch {};
+        return;
     }
+
+    dvui.icon(@src(), app.name, dvui.entypo.cog, .{}, .{
+        .id_extra = id + 1,
+        .min_size_content = .all(15),
+        .max_size_content = .all(15),
+        .gravity_x = 0.5,
+        .gravity_y = 0.5,
+        .color_text = .{ .color = C.muted },
+        .role = .none,
+    });
+}
+
+fn aspectFitIconRect(bounds: dvui.RectScale, width: u32, height: u32) dvui.RectScale {
+    if (width == 0 or height == 0 or bounds.r.empty()) return bounds;
+    const w: f32 = @floatFromInt(width);
+    const h: f32 = @floatFromInt(height);
+    const s = @min(bounds.r.w / w, bounds.r.h / h);
+    const out_w = @round(w * s);
+    const out_h = @round(h * s);
+    return .{
+        .s = bounds.s,
+        .r = .{
+            .x = @round(bounds.r.x + (bounds.r.w - out_w) / 2.0),
+            .y = @round(bounds.r.y + (bounds.r.h - out_h) / 2.0),
+            .w = out_w,
+            .h = out_h,
+        },
+    };
+}
+
+fn matchesAppQuery(app: apps_mod.AppInfo, query: []const u8) bool {
+    if (query.len == 0) return true;
+    return containsIgnoreCase(app.name, query) or
+        containsIgnoreCase(app.exec_bin, query) or
+        containsIgnoreCase(app.id, query);
+}
+
+fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (needle.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
 }
 
 fn renderRenameBookmarkDialog(state: *browser.State, action: *?layout.Action) void {
     Components.sectionTitle(@src(), "重命名收藏", .{ .id_extra = 1040, .margin = .{ .h = 12 } });
+    const font = Theme.font(.control);
+    const line_h = font.textHeight();
+    const pad_y = @max(4.0, @floor((36.0 - 2.0 - line_h) / 2.0));
+
     var entry_data: dvui.WidgetData = undefined;
     const res = Components.textEntry(@src(), .{
         .buffer = &state.dialog.buffer,
@@ -361,10 +614,10 @@ fn renderRenameBookmarkDialog(state: *browser.State, action: *?layout.Action) vo
         .id_extra = 1041,
         .data_out = &entry_data,
         .expand = .horizontal,
-        .min_size_content = .{ .h = 34 },
-        .padding = .{ .x = 10, .y = 6, .w = 10, .h = 6 },
+        .min_size_content = .{ .h = line_h },
+        .padding = .{ .x = 10, .y = pad_y, .w = 10, .h = pad_y },
         .margin = .{ .h = 16 },
-        .font = Theme.font(.control),
+        .font = font,
         .label = .{ .text = "收藏夹名称" },
     });
     if (state.dialog.needs_focus) {

@@ -14,6 +14,7 @@ const settings_mod = @import("file_manager/model/settings.zig");
 const tabs_mod = @import("file_manager/model/tabs.zig");
 const browser = @import("file_manager/model/state.zig");
 const mounts = @import("file_manager/fs/mounts.zig");
+const apps_mod = @import("file_manager/fs/apps.zig");
 const provider = @import("file_manager/fs/provider.zig");
 const worker_mod = @import("file_manager/fs/worker.zig");
 const vol_worker_mod = @import("file_manager/fs/volume_worker.zig");
@@ -32,6 +33,7 @@ test {
     _ = settings_mod;
     _ = tabs_mod;
     _ = mounts;
+    _ = apps_mod;
     _ = provider;
     _ = worker_mod;
     _ = vol_worker_mod;
@@ -155,11 +157,92 @@ test "headless UI supports Ctrl+A, Ctrl+D duplicate, list view, and new folder d
     UiHarness.state.view_mode = .list;
     try dvui.testing.settle(UiHarness.frame);
 
-    try dvui.testing.moveTo("fm-new-folder-btn");
-    try dvui.testing.click(.left);
+    var ctrl_shift: dvui.enums.Mod = .lcontrol;
+    ctrl_shift.combine(.lshift);
+    try dvui.testing.pressKey(.n, ctrl_shift);
     _ = try dvui.testing.step(UiHarness.frame);
     try std.testing.expectEqual(browser.DialogKind.new_folder, UiHarness.state.dialog.kind);
+    _ = try dvui.testing.step(UiHarness.frame);
     _ = try dvui.testing.tagGet("fm-modal-dialog");
+}
+
+test "headless UI exits address edit on outside click, opens context menu, and handles side buttons" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    try populateSampleState(gpa);
+    defer UiHarness.state.deinit();
+
+    try UiHarness.state.history.push(gpa, loc.Location.local("/home/user/Downloads"));
+    UiHarness.state.view_mode = .list;
+
+    UiHarness.icon_service = try icons.Service.create(gpa, io, .{});
+    defer UiHarness.icon_service.destroy();
+
+    var window = try dvui.testing.init(.{ .window_size = .{ .w = 1024, .h = 720 } });
+    defer window.deinit();
+
+    try dvui.testing.settle(UiHarness.frame);
+
+    // 1. Address bar enters edit mode on right-click and exits immediately on clicking outside.
+    try dvui.testing.moveTo("fm-breadcrumb-bar");
+    try dvui.testing.click(.right);
+    _ = try dvui.testing.step(UiHarness.frame);
+    try std.testing.expect(UiHarness.state.address_edit.active);
+    _ = try dvui.testing.step(UiHarness.frame);
+
+    try dvui.testing.moveTo("fm-listing-pane");
+    try dvui.testing.click(.left);
+    _ = try dvui.testing.step(UiHarness.frame);
+    try std.testing.expect(!UiHarness.state.address_edit.active);
+
+    // 2. Right-clicking listing pane opens context menu and keeps it open across frames.
+    try dvui.testing.moveTo("fm-listing-pane");
+    try dvui.testing.click(.right);
+    _ = try dvui.testing.step(UiHarness.frame);
+    try std.testing.expect(UiHarness.state.menu.kind != .none);
+    _ = try dvui.testing.step(UiHarness.frame);
+    try std.testing.expect(UiHarness.state.menu.kind != .none);
+    _ = try dvui.testing.tagGet("fm-context-menu");
+
+    // Pressing Escape closes the context menu.
+    try dvui.testing.pressKey(.escape, .none);
+    _ = try dvui.testing.step(UiHarness.frame);
+    try std.testing.expectEqual(browser.MenuKind.none, UiHarness.state.menu.kind);
+
+    // 3. Mouse side button (.four) triggers back navigation.
+    UiHarness.last_action = null;
+    try dvui.testing.click(.four);
+    _ = try dvui.testing.step(UiHarness.frame);
+    try std.testing.expect(UiHarness.last_action != null and UiHarness.last_action.? == .back);
+
+    // 4. Ctrl+1 / Ctrl+2 switch view mode and Escape clears selection.
+    try dvui.testing.pressKey(.one, .lcontrol);
+    _ = try dvui.testing.step(UiHarness.frame);
+    try std.testing.expect(UiHarness.last_action != null and UiHarness.last_action.? == .set_view_mode);
+    try std.testing.expectEqual(browser.ViewMode.grid, UiHarness.last_action.?.set_view_mode);
+
+    UiHarness.state.selection.selectAll(UiHarness.state.entries.visible.items);
+    try std.testing.expectEqual(@as(usize, 2), UiHarness.state.selection.count());
+    try dvui.testing.pressKey(.escape, .none);
+    _ = try dvui.testing.step(UiHarness.frame);
+    try std.testing.expectEqual(@as(usize, 0), UiHarness.state.selection.count());
+
+    // 5. Properties dialog shows a bottom "确定" button that closes the dialog.
+    UiHarness.state.dialog.kind = .properties;
+    UiHarness.state.dialog.properties.name = try Files.Text.init("notes.txt");
+    UiHarness.state.dialog.properties.path = try Files.Text.init("/home/user/Documents/notes.txt");
+    try dvui.testing.settle(UiHarness.frame);
+    try dvui.testing.moveTo("fm-dialog-ok-btn");
+    try dvui.testing.click(.left);
+    _ = try dvui.testing.step(UiHarness.frame);
+    try std.testing.expectEqual(browser.DialogKind.none, UiHarness.state.dialog.kind);
+
+    // 6. Open With dialog renders search input and "作为命令启动" button without clipping.
+    UiHarness.state.startOpenWithDialog(0);
+    try dvui.testing.settle(UiHarness.frame);
+    _ = try dvui.testing.tagGet("fm-open-with-input");
+    _ = try dvui.testing.tagGet("fm-open-with-cmd-btn");
 }
 
 test "headless UI renders Trash banner and Trash list columns" {
@@ -228,7 +311,6 @@ test "headless UI renders multi-tab strip, op progress bar, type-ahead jump, and
     try dvui.testing.settle(UiHarness.frame);
     _ = try dvui.testing.tagGet("fm-tab-strip");
     _ = try dvui.testing.tagGet("fm-op-progress-bar");
-    _ = try dvui.testing.tagGet("fm-pin-current-btn");
 
     // Type-ahead 'n' selects notes.txt
     try dvui.testing.writeText("n");

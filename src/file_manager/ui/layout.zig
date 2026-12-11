@@ -6,6 +6,7 @@ const icons = @import("system_icons");
 const Theme = @import("nalume_ui").theme;
 const browser = @import("../model/state.zig");
 const worker_mod = @import("../fs/worker.zig");
+const apps_mod = @import("../fs/apps.zig");
 
 pub const Action = union(enum) {
     navigate: Files.Text,
@@ -59,6 +60,7 @@ pub const Frame = struct {
     now_ms: u64,
     font_message: ?[]const u8 = null,
     op_progress: worker_mod.OpProgress = .{},
+    apps: []const apps_mod.AppInfo = &.{},
 };
 
 pub const Metrics = struct {

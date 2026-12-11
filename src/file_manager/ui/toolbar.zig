@@ -1,4 +1,4 @@
-//! Top navigation toolbar: back/forward/up, clickable/editable breadcrumb, search, view mode, sort, and new folder.
+//! Top navigation toolbar: back/forward/up, clickable/editable breadcrumb, search, view mode, and sort.
 const std = @import("std");
 const dvui = @import("dvui");
 const Files = @import("file_operations");
@@ -56,27 +56,12 @@ pub fn render(state: *browser.State, action: *?layout.Action) void {
 
     var sort_data: dvui.WidgetData = undefined;
     if (iconToggleButtonWithData(212, "排序", dvui.entypo.select_arrows, state.menu.kind == .sort, &sort_data, true)) {
-        const r = sort_data.borderRectScale().r;
-        const scale = dvui.windowNaturalScale();
-        state.menu.at = .{ r.x / scale, (r.y + r.h + 4) / scale };
-        state.menu.kind = if (state.menu.kind == .sort) .none else .sort;
-    }
-
-    if (!state.isTrash()) {
-        if (Components.button(@src(), "新建文件夹", .{
-            .icon = dvui.entypo.folder,
-            .tone = .primary,
-            .weight = .bold,
-        }, .{
-            .id_extra = 213,
-            .gravity_y = 0.5,
-            .min_size_content = .{ .h = layout.Metrics.toolbar_height },
-            .max_size_content = .height(layout.Metrics.toolbar_height),
-            .padding = .{ .x = 12, .w = 12 },
-            .margin = .{ .x = 6 },
-            .tag = "fm-new-folder-btn",
-        })) {
-            state.startNewFolderDialog();
+        if (state.menu.kind == .sort) {
+            state.menu.close();
+        } else {
+            const r = sort_data.borderRectScale().r;
+            const scale = dvui.windowNaturalScale();
+            state.menu.open(.sort, .{ r.x / scale, (r.y + r.h + 4) / scale });
         }
     }
 }

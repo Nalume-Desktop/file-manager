@@ -47,7 +47,7 @@ fn appModule(
         module.addImport("views", b.dependency("views", options).module("views"));
         module.addImport("appearance_bus", b.dependency("nalume_ui", options).module("appearance_bus"));
     }
-    inline for (.{ "file_operations", "desktop_launch" }) |name| {
+    inline for (.{ "file_operations", "desktop_entry", "desktop_launch" }) |name| {
         module.addImport(name, b.dependency(name, .{ .target = target, .optimize = optimize }).module(name));
     }
     return module;

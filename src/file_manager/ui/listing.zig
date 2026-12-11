@@ -30,17 +30,41 @@ pub fn render(state: *browser.State, frame: layout.Frame, action: *?layout.Actio
 
     const pane_rect = container.data().borderRectScale().r;
     var item_hit_any = false;
+    const modal_open = state.dialog.kind != .none;
+    const menu_open = state.menu.kind != .none;
+    if (modal_open or menu_open) {
+        state.marquee.clear();
+        if (state.drag.kind == .pending_entries or state.drag.kind == .entries) {
+            state.drag.clear();
+        }
+    } else if (state.marquee.active) {
+        const mp = dvui.currentWindow().mouse_pt;
+        state.marquee.cur_x = mp.x;
+        state.marquee.cur_y = mp.y;
+    }
+
+    if (!modal_open and !menu_open and state.drag.kind == .pending_entries and !hasLeftRelease()) {
+        const mp = dvui.currentWindow().mouse_pt;
+        if (@abs(mp.x - state.drag.start_x) >= 6.0 or @abs(mp.y - state.drag.start_y) >= 6.0) {
+            if (!state.isTrash() and state.selection.count() > 0) {
+                beginEntriesDrag(state);
+            } else {
+                state.drag.clear();
+            }
+        }
+    }
+
     const marquee_rect = activeMarqueeRect(state);
     if (marquee_rect != null) {
         state.selection.clear();
         if (state.marquee.additive) {
             for (state.marquee.base_selected.items) |idx| {
-                state.selection.toggle(idx);
+                state.selection.add(idx);
             }
         }
     }
 
-    const has_mouse_event = hasAnyMouseEvent();
+    const has_mouse_event = !modal_open and hasAnyMouseEvent();
 
     switch (state.view_mode) {
         .grid => renderGrid(state, frame, action, &item_hit_any, marquee_rect, has_mouse_event),
@@ -62,47 +86,53 @@ pub fn render(state: *browser.State, frame: layout.Frame, action: *?layout.Actio
     }
 
     // Blank-area interactions: right-click context menu, left-click clear + rubber-band marquee start.
-    for (dvui.events()) |*event| {
-        if (event.evt != .mouse) continue;
-        const mouse = event.evt.mouse;
+    if (!modal_open) {
+        for (dvui.events()) |*event| {
+            if (event.evt != .mouse) continue;
+            const mouse = event.evt.mouse;
 
-        if (state.marquee.active) {
-            if (mouse.action == .motion) {
+            if (state.marquee.active) {
+                if (mouse.action == .motion) {
+                    state.marquee.cur_x = mouse.p.x;
+                    state.marquee.cur_y = mouse.p.y;
+                } else if (mouse.action == .release and mouse.button == .left) {
+                    state.marquee.clear();
+                }
+                continue;
+            }
+
+            if (event.handled or item_hit_any or !pane_rect.contains(mouse.p)) continue;
+
+            if (mouse.action == .press and mouse.button == .right) {
+                dvui.focusWidget(null, null, null);
+                const nat = mouse.p.toNatural();
+                state.menu.open(.background, .{ nat.x, nat.y });
+                event.handled = true;
+                return;
+            }
+            if (menu_open or state.drag.isActive()) continue;
+            if (mouse.action == .press and mouse.button == .left) {
+                dvui.focusWidget(null, null, null);
+                state.pending_single_select = null;
+                state.drag.clear();
+                const additive = ctrlHeld(mouse.mod);
+                state.marquee.base_selected.clearRetainingCapacity();
+                if (additive) {
+                    for (state.entries.visible.items) |idx| {
+                        if (state.selection.isSelected(idx)) {
+                            state.marquee.base_selected.append(state.gpa, idx) catch {};
+                        }
+                    }
+                } else if (!shiftHeld(mouse.mod)) {
+                    state.selection.clear();
+                }
+                state.marquee.active = true;
+                state.marquee.additive = additive;
+                state.marquee.start_x = mouse.p.x;
+                state.marquee.start_y = mouse.p.y;
                 state.marquee.cur_x = mouse.p.x;
                 state.marquee.cur_y = mouse.p.y;
-            } else if (mouse.action == .release and mouse.button == .left) {
-                state.marquee.clear();
             }
-            continue;
-        }
-
-        if (item_hit_any or !pane_rect.contains(mouse.p)) continue;
-
-        if (mouse.action == .press and mouse.button == .right) {
-            const nat = mouse.p.toNatural();
-            state.menu.kind = .background;
-            state.menu.at = .{ nat.x, nat.y };
-            event.handled = true;
-            return;
-        }
-        if (mouse.action == .press and mouse.button == .left) {
-            const additive = ctrlHeld(mouse.mod);
-            state.marquee.base_selected.clearRetainingCapacity();
-            if (additive) {
-                for (state.entries.visible.items) |idx| {
-                    if (state.selection.isSelected(idx)) {
-                        state.marquee.base_selected.append(state.gpa, idx) catch {};
-                    }
-                }
-            } else if (!shiftHeld(mouse.mod)) {
-                state.selection.clear();
-            }
-            state.marquee.active = true;
-            state.marquee.additive = additive;
-            state.marquee.start_x = mouse.p.x;
-            state.marquee.start_y = mouse.p.y;
-            state.marquee.cur_x = mouse.p.x;
-            state.marquee.cur_y = mouse.p.y;
         }
     }
 
@@ -157,12 +187,14 @@ fn renderEmptyState(state: *browser.State, container: *dvui.BoxWidget) void {
         });
     }
 
+    if (state.dialog.kind != .none) return;
     const pane_rect = container.data().borderRectScale().r;
     for (dvui.events()) |*event| {
+        if (event.handled) continue;
         if (event.evt == .mouse and event.evt.mouse.action == .press and event.evt.mouse.button == .right and pane_rect.contains(event.evt.mouse.p)) {
+            dvui.focusWidget(null, null, null);
             const nat = event.evt.mouse.p.toNatural();
-            state.menu.kind = .background;
-            state.menu.at = .{ nat.x, nat.y };
+            state.menu.open(.background, .{ nat.x, nat.y });
             event.handled = true;
             return;
         }
@@ -197,9 +229,22 @@ fn renderSpacer(id: usize, height: f32) void {
     sp.deinit();
 }
 
+fn itemRectId(scroll_data: *dvui.WidgetData, entry_index: usize) dvui.Id {
+    return scroll_data.id.update(std.mem.asBytes(&entry_index));
+}
+
 fn hasAnyMouseEvent() bool {
     for (dvui.events()) |event| {
         if (event.evt == .mouse) return true;
+    }
+    return false;
+}
+
+fn hasLeftRelease() bool {
+    for (dvui.events()) |event| {
+        if (event.evt == .mouse and event.evt.mouse.action == .release and event.evt.mouse.button == .left) {
+            return true;
+        }
     }
     return false;
 }
@@ -233,6 +278,7 @@ fn renderGrid(
     });
     defer scroll.deinit();
 
+    const scroll_data = scroll.data();
     const visible = state.entries.visible.items;
     const total_rows = (visible.len + cols - 1) / cols;
     const row_h = layout.Metrics.tile_height + layout.Metrics.tile_gap;
@@ -260,6 +306,15 @@ fn renderGrid(
         while (vis_idx < row_end) : (vis_idx += 1) {
             const entry_index = visible[vis_idx];
             const item = &state.entries.items.items[entry_index];
+            const rect_id = itemRectId(scroll_data, entry_index);
+            const prev_rect = dvui.dataGet(null, rect_id, "fm_r", dvui.Rect.Physical);
+            if (marquee_rect) |mr| {
+                if (prev_rect) |pr| {
+                    if (rectsIntersect(pr, mr)) {
+                        state.selection.add(entry_index);
+                    }
+                }
+            }
             const selected = state.selection.isSelected(entry_index);
             const is_cut = state.clipboard.containsCutPath(item.path);
 
@@ -274,9 +329,8 @@ fn renderGrid(
                 .padding = .{ .x = 6, .y = 8, .w = 6, .h = 6 },
                 .margin = .all(layout.Metrics.tile_gap / 2.0),
                 .background = selected or drop_hover,
-                .color_fill = .{ .color = if (selected) C.selected else C.selected.opacity(0.35) },
-                .border = if (drop_hover) .all(1) else .{},
-                .color_border = .{ .color = C.accent },
+                .color_fill = .{ .color = if (selected) C.selected else C.selected.opacity(0.28) },
+                .border = .{},
                 .corners = .all(radii.control),
                 .role = .none,
             });
@@ -302,15 +356,24 @@ fn renderGrid(
                     .expand = .horizontal,
                     .padding = .{},
                     .margin = .{},
-                    .font = Theme.font(.caption).withWeight(if (selected) .bold else .normal),
+                    .font = Theme.font(.caption),
                     .color_text = .{ .color = (if (selected) C.accent else C.text).opacity(icon_alpha) },
                 });
             }
 
             const item_rect = tile_data.borderRectScale().r;
+            dvui.dataSet(null, rect_id, "fm_r", item_rect);
+            if (drop_hover) {
+                const active_target = item_rect.contains(dvui.currentWindow().mouse_pt);
+                item_rect.stroke(.all(radii.control), .{
+                    .thickness = if (active_target) 1.5 else 1.0,
+                    .color = .{ .color = if (active_target) C.accent else C.accent.opacity(0.45) },
+                });
+            }
             if (marquee_rect) |mr| {
-                if (rectsIntersect(item_rect, mr)) {
-                    state.selection.toggle(entry_index);
+                if (prev_rect == null and rectsIntersect(item_rect, mr)) {
+                    state.selection.add(entry_index);
+                    dvui.refresh(null, @src(), null);
                 }
             }
             if (has_mouse_event or state.drag.kind != .none) {
@@ -349,6 +412,7 @@ fn renderList(
     });
     defer scroll.deinit();
 
+    const scroll_data = scroll.data();
     const visible = state.entries.visible.items;
     const row_h = layout.Metrics.list_row_height + 1.0;
     const range = visibleRowRange(visible.len, row_h, frame.listing_scroll.viewport.y, frame.listing_scroll.viewport.h);
@@ -360,6 +424,15 @@ fn renderList(
     while (vis_idx < range.end) : (vis_idx += 1) {
         const entry_index = visible[vis_idx];
         const item = &state.entries.items.items[entry_index];
+        const rect_id = itemRectId(scroll_data, entry_index);
+        const prev_rect = dvui.dataGet(null, rect_id, "fm_r", dvui.Rect.Physical);
+        if (marquee_rect) |mr| {
+            if (prev_rect) |pr| {
+                if (rectsIntersect(pr, mr)) {
+                    state.selection.add(entry_index);
+                }
+            }
+        }
         const selected = state.selection.isSelected(entry_index);
         const is_cut = state.clipboard.containsCutPath(item.path);
         const drop_hover = state.drag.kind == .entries and item.kind == .directory and !selected and !state.isTrash();
@@ -374,9 +447,8 @@ fn renderList(
             .padding = .{ .x = layout.ColumnLayout.row_pad_x, .w = layout.ColumnLayout.row_pad_x },
             .margin = .{ .h = 1 },
             .background = selected or drop_hover,
-            .color_fill = .{ .color = if (selected) C.selected else C.selected.opacity(0.35) },
-            .border = if (drop_hover) .all(1) else .{},
-            .color_border = .{ .color = C.accent },
+            .color_fill = .{ .color = if (selected) C.selected else C.selected.opacity(0.28) },
+            .border = .{},
             .corners = .all(radii.control),
             .role = .none,
         });
@@ -406,7 +478,7 @@ fn renderList(
                 .expand = .horizontal,
                 .gravity_y = 0.5,
                 .margin = .{ .w = layout.ColumnLayout.gap },
-                .font = Theme.font(.control).withWeight(if (selected) .bold else .normal),
+                .font = Theme.font(.control),
                 .color_text = .{ .color = (if (selected) C.accent else C.text).opacity(alpha) },
             });
 
@@ -448,9 +520,18 @@ fn renderList(
         }
 
         const item_rect = row_data.borderRectScale().r;
+        dvui.dataSet(null, rect_id, "fm_r", item_rect);
+        if (drop_hover) {
+            const active_target = item_rect.contains(dvui.currentWindow().mouse_pt);
+            item_rect.stroke(.all(radii.control), .{
+                .thickness = if (active_target) 1.5 else 1.0,
+                .color = .{ .color = if (active_target) C.accent else C.accent.opacity(0.45) },
+            });
+        }
         if (marquee_rect) |mr| {
-            if (rectsIntersect(item_rect, mr)) {
-                state.selection.toggle(entry_index);
+            if (prev_rect == null and rectsIntersect(item_rect, mr)) {
+                state.selection.add(entry_index);
+                dvui.refresh(null, @src(), null);
             }
         }
         if (has_mouse_event or state.drag.kind != .none) {
@@ -531,6 +612,7 @@ fn renderTrashList(
     });
     defer scroll.deinit();
 
+    const scroll_data = scroll.data();
     const visible = state.entries.visible.items;
     const row_h = layout.Metrics.list_row_height + 1.0;
     const range = visibleRowRange(visible.len, row_h, frame.listing_scroll.viewport.y, frame.listing_scroll.viewport.h);
@@ -542,6 +624,15 @@ fn renderTrashList(
     while (vis_idx < range.end) : (vis_idx += 1) {
         const entry_index = visible[vis_idx];
         const item = &state.entries.items.items[entry_index];
+        const rect_id = itemRectId(scroll_data, entry_index);
+        const prev_rect = dvui.dataGet(null, rect_id, "fm_r", dvui.Rect.Physical);
+        if (marquee_rect) |mr| {
+            if (prev_rect) |pr| {
+                if (rectsIntersect(pr, mr)) {
+                    state.selection.add(entry_index);
+                }
+            }
+        }
         const selected = state.selection.isSelected(entry_index);
 
         var row_data: dvui.WidgetData = undefined;
@@ -581,7 +672,7 @@ fn renderTrashList(
                 .expand = .horizontal,
                 .gravity_y = 0.5,
                 .margin = .{ .w = layout.TrashColumnLayout.gap },
-                .font = Theme.font(.control).withWeight(if (selected) .bold else .normal),
+                .font = Theme.font(.control),
                 .color_text = .{ .color = if (selected) C.accent else C.text },
             });
 
@@ -620,9 +711,11 @@ fn renderTrashList(
         }
 
         const item_rect = row_data.borderRectScale().r;
+        dvui.dataSet(null, rect_id, "fm_r", item_rect);
         if (marquee_rect) |mr| {
-            if (rectsIntersect(item_rect, mr)) {
-                state.selection.toggle(entry_index);
+            if (prev_rect == null and rectsIntersect(item_rect, mr)) {
+                state.selection.add(entry_index);
+                dvui.refresh(null, @src(), null);
             }
         }
         if (has_mouse_event or state.drag.kind != .none) {
@@ -736,6 +829,8 @@ fn handleItemEvents(
     item_hit_any: *bool,
 ) void {
     _ = vis_idx;
+    if (state.marquee.active) return;
+
     if (state.drag.kind == .entries and item.kind == .directory and !state.selection.isSelected(entry_index) and !state.isTrash()) {
         for (dvui.events()) |*event| {
             if (event.evt == .mouse and event.evt.mouse.action == .release and event.evt.mouse.button == .left and rect.contains(event.evt.mouse.p)) {
@@ -743,28 +838,48 @@ fn handleItemEvents(
                     action.* = if (state.drag.copy_mode) .{ .drop_copy_to_folder = dest } else .{ .drop_to_folder = dest };
                 } else |_| {}
                 state.drag.clear();
-                dvui.dragEnd();
                 event.handled = true;
                 return;
             }
         }
     }
 
+    const menu_open = state.menu.kind != .none;
     for (dvui.events()) |*event| {
-        if (event.evt != .mouse) continue;
+        if (event.handled or event.evt != .mouse) continue;
         const mouse = event.evt.mouse;
         if (!rect.contains(mouse.p)) continue;
 
-        item_hit_any.* = true;
+        if (mouse.action == .press) {
+            item_hit_any.* = true;
+        }
+
+        if (mouse.action == .press and mouse.button == .right) {
+            dvui.focusWidget(null, null, null);
+            state.pending_single_select = null;
+            if (!state.selection.isSelected(entry_index)) {
+                state.selection.selectSingle(entry_index);
+            }
+            const nat = mouse.p.toNatural();
+            state.menu.open(.item, .{ nat.x, nat.y });
+            state.menu.target_index = entry_index;
+            event.handled = true;
+            return;
+        }
+
+        if (menu_open) continue;
 
         if (mouse.action == .press and mouse.button == .middle and item.kind == .directory and !state.isTrash()) {
+            dvui.focusWidget(null, null, null);
             if (Files.Text.init(item.path)) |p| action.* = .{ .open_in_new_tab = p } else |_| {}
             event.handled = true;
             return;
         }
 
         if (mouse.action == .press and mouse.button == .left) {
-            state.menu.kind = .none;
+            dvui.focusWidget(null, null, null);
+            state.menu.close();
+            state.pending_single_select = null;
             const is_double = state.last_click_index == entry_index and
                 frame.now_ms >= state.last_click_ms and
                 frame.now_ms - state.last_click_ms < 400;
@@ -776,9 +891,12 @@ fn handleItemEvents(
             } else {
                 if (!state.selection.isSelected(entry_index)) {
                     state.selection.selectSingle(entry_index);
+                } else if (state.selection.count() > 1) {
+                    state.pending_single_select = entry_index;
                 }
                 if (is_double) {
                     state.last_click_ms = 0;
+                    state.pending_single_select = null;
                     action.* = .{ .open = entry_index };
                     event.handled = true;
                     return;
@@ -786,40 +904,29 @@ fn handleItemEvents(
                 state.last_click_ms = frame.now_ms;
                 state.last_click_index = entry_index;
                 if (!state.isTrash()) {
-                    dvui.dragPreStart(mouse.button, mouse.p, .{ .name = "fm_entries" });
+                    state.drag.clear();
+                    state.drag.kind = .pending_entries;
+                    state.drag.start_x = mouse.p.x;
+                    state.drag.start_y = mouse.p.y;
+                    state.drag.copy_mode = ctrlHeld(mouse.mod);
                 }
             }
             event.handled = true;
             return;
         }
 
-        if (mouse.action == .release and mouse.button == .left and !ctrlHeld(mouse.mod) and !shiftHeld(mouse.mod)) {
-            if (state.drag.kind == .none and !state.marquee.active and state.selection.count() > 1 and state.selection.isSelected(entry_index)) {
+        if (mouse.action == .release and mouse.button == .left) {
+            const pending = state.pending_single_select;
+            state.pending_single_select = null;
+            if (pending == entry_index and !state.drag.isActive() and !state.marquee.active and state.selection.count() > 1 and state.selection.isSelected(entry_index)) {
                 state.selection.selectSingle(entry_index);
             }
-        }
-
-        if (mouse.action == .press and mouse.button == .right) {
-            if (!state.selection.isSelected(entry_index)) {
-                state.selection.selectSingle(entry_index);
-            }
-            const nat = mouse.p.toNatural();
-            state.menu.kind = .item;
-            state.menu.target_index = entry_index;
-            state.menu.at = .{ nat.x, nat.y };
-            event.handled = true;
-            return;
-        }
-    }
-
-    if (state.drag.kind == .none and !state.isTrash() and dvui.dragName("fm_entries")) {
-        if (dvui.dragging(dvui.currentWindow().mouse_pt, "fm_entries") != null and state.selection.isSelected(entry_index)) {
-            beginEntriesDrag(state);
         }
     }
 }
 
 fn beginEntriesDrag(state: *browser.State) void {
+    state.pending_single_select = null;
     const indices = state.selection.ordered(state.gpa, state.entries.visible.items) catch return;
     defer state.gpa.free(indices);
     if (indices.len == 0) return;

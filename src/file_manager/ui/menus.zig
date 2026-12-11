@@ -14,6 +14,8 @@ pub fn render(state: *browser.State, action: *?layout.Action) void {
     if (state.menu.kind == .none) return;
 
     const kind = state.menu.kind;
+    const just_opened = state.menu.just_opened;
+    state.menu.just_opened = false;
     var menu_rect: dvui.Rect.Physical = .{};
     {
         const win_rect = dvui.windowRect();
@@ -43,18 +45,21 @@ pub fn render(state: *browser.State, action: *?layout.Action) void {
         }
     }
 
+    if (just_opened or state.menu.kind == .none) return;
+
     for (dvui.events()) |*event| {
         switch (event.evt) {
             .key => |key| {
                 if (key.action == .down and key.code == .escape) {
                     event.handled = true;
-                    state.menu.kind = .none;
+                    state.menu.close();
                     return;
                 }
             },
             .mouse => |mouse| {
                 if (mouse.action == .press and !menu_rect.contains(mouse.p)) {
-                    state.menu.kind = .none;
+                    state.menu.close();
+                    event.handled = true;
                     return;
                 }
             },

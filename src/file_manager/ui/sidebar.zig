@@ -38,6 +38,7 @@ pub fn render(state: *browser.State, action: *?layout.Action) void {
 }
 
 fn renderFavoritesSection(state: *browser.State, action: *?layout.Action) void {
+    var hdr_rect: dvui.Rect.Physical = .{};
     {
         var hdr = dvui.box(@src(), .{ .dir = .horizontal }, .{
             .id_extra = 11,
@@ -49,43 +50,20 @@ fn renderFavoritesSection(state: *browser.State, action: *?layout.Action) void {
             .role = .none,
         });
         defer hdr.deinit();
+        hdr_rect = hdr.data().borderRectScale().r;
         Components.text(@src(), "收藏夹", C.muted, .{
             .id_extra = 110,
             .expand = .horizontal,
             .gravity_y = 0.5,
             .font = Theme.font(.caption).withWeight(.bold),
         });
-        const can_pin = !state.isTrash() and !state.bookmarks.containsPath(state.location.path.slice());
-        var pin_btn: dvui.ButtonWidget = undefined;
-        pin_btn.init(@src(), .{}, .{
-            .id_extra = 111,
-            .label = .{ .text = "收藏当前目录" },
-            .min_size_content = .all(22),
-            .max_size_content = .all(22),
-            .gravity_y = 0.5,
-            .padding = .{},
-            .margin = .{},
-            .border = .{},
-            .corners = .all(6),
-            .background = false,
-            .color_fill_hover = .{ .color = if (can_pin) C.raised else C.surface },
-            .tag = "fm-pin-current-btn",
-            .role = .none,
-        });
-        defer pin_btn.deinit();
-        if (can_pin) pin_btn.processEvents();
-        pin_btn.drawBackground();
-        dvui.icon(@src(), "+", dvui.entypo.plus, .{}, .{
-            .id_extra = 112,
-            .min_size_content = .all(13),
-            .max_size_content = .all(13),
-            .gravity_x = 0.5,
-            .gravity_y = 0.5,
-            .color_text = .{ .color = if (can_pin) C.accent else C.muted.opacity(0.35) },
-            .role = .none,
-        });
-        if (can_pin and pin_btn.clicked()) {
-            action.* = .{ .add_bookmark = state.location.path };
+    }
+
+    if (state.drag.kind == .pending_bookmark and !hasLeftRelease()) {
+        const mp = dvui.currentWindow().mouse_pt;
+        if (@abs(mp.x - state.drag.start_x) >= 6.0 or @abs(mp.y - state.drag.start_y) >= 6.0) {
+            state.drag.kind = .bookmark;
+            state.drag.label = state.drag.bookmark_label;
         }
     }
 
@@ -99,8 +77,8 @@ fn renderFavoritesSection(state: *browser.State, action: *?layout.Action) void {
         .margin = .{},
         .background = dragging_entries and state.drag.has_directory,
         .color_fill = .{ .color = C.selected.opacity(0.25) },
-        .border = if (dragging_entries and state.drag.has_directory) .all(1) else .{},
-        .color_border = .{ .color = C.accent },
+        .border = .all(1),
+        .color_border = .{ .color = if (dragging_entries and state.drag.has_directory) C.accent else dvui.Color.transparent },
         .corners = .all(radii.control),
         .tag = "fm-favorites-dropzone",
         .role = .none,
@@ -123,10 +101,18 @@ fn renderFavoritesSection(state: *browser.State, action: *?layout.Action) void {
         for (state.bookmarks.items.items, 0..) |bm, idx| {
             const selected = !state.isTrash() and std.mem.eql(u8, bm.path, state.location.path.slice());
             var row_rect: dvui.Rect.Physical = .{};
-            const hovered_drag = (dragging_entries or dragging_bookmark) and isMouseInRect(&row_rect);
 
-            const clicked = bookmarkRow(bm, selected, hovered_drag, 20 + idx, &row_rect);
-            if (clicked) {
+            const clicked = bookmarkRow(bm, selected, false, 20 + idx, &row_rect);
+            const hovered_drag = (dragging_entries or (dragging_bookmark and state.drag.bookmark_id != bm.id)) and row_rect.contains(dvui.currentWindow().mouse_pt);
+            if (hovered_drag) {
+                if (dragging_bookmark) {
+                    const line: dvui.Rect.Physical = .{ .x = row_rect.x + 6, .y = row_rect.y, .w = @max(0, row_rect.w - 12), .h = 2.0 };
+                    line.fill(.all(1), .{ .color = .{ .color = C.accent } });
+                } else {
+                    row_rect.stroke(.all(radii.control), .{ .thickness = 1.5, .color = .{ .color = C.accent } });
+                }
+            }
+            if (clicked and !state.drag.isActive()) {
                 if (Files.Text.init(bm.path)) |t| {
                     action.* = .{ .navigate = t };
                 } else |_| {}
@@ -135,32 +121,43 @@ fn renderFavoritesSection(state: *browser.State, action: *?layout.Action) void {
             // Right-click bookmark context menu & drag-to-reorder.
             handleBookmarkRowEvents(state, action, bm, idx, row_rect, &dropped_on_specific_row);
         }
-
-        if (dragging_entries and state.drag.has_directory) {
-            var hint = dvui.box(@src(), .{ .dir = .horizontal }, .{
-                .id_extra = 78,
-                .expand = .horizontal,
-                .min_size_content = .{ .h = 28 },
-                .padding = .{ .x = 8, .w = 8 },
-                .margin = .{ .y = 4 },
-                .role = .none,
-            });
-            defer hint.deinit();
-            Components.text(@src(), "拖放文件夹到此添加收藏", C.accent, .{
-                .id_extra = 79,
-                .gravity_y = 0.5,
-                .font = Theme.font(.caption),
-            });
-        }
     }
 
-    // Drop a dragged folder anywhere onto the Favorites dropzone (when not dropped on an existing item to move/copy).
-    if (dragging_entries and state.drag.has_directory and !dropped_on_specific_row) {
-        if (releaseInside(fav_rect)) {
+    var add_zone_rect: dvui.Rect.Physical = .{};
+    if (dragging_entries and state.drag.has_directory) {
+        var hint = dvui.box(@src(), .{ .dir = .horizontal }, .{
+            .id_extra = 78,
+            .expand = .horizontal,
+            .min_size_content = .{ .h = 32 },
+            .max_size_content = .height(32),
+            .padding = .{ .x = 8, .w = 8 },
+            .margin = .{ .y = 4 },
+            .background = true,
+            .color_fill = .{ .color = C.selected.opacity(0.6) },
+            .border = .all(1),
+            .color_border = .{ .color = C.accent },
+            .corners = .all(radii.control),
+            .role = .none,
+        });
+        defer hint.deinit();
+        add_zone_rect = hint.data().borderRectScale().r;
+        Components.text(@src(), "＋ 拖放到此添加快捷方式", C.accent, .{
+            .id_extra = 79,
+            .gravity_x = 0.5,
+            .gravity_y = 0.5,
+            .font = Theme.font(.caption),
+        });
+    }
+
+    // Drop a dragged folder onto the Favorites add-zone, header, or empty space to pin as a shortcut.
+    if (dragging_entries and state.drag.has_directory) {
+        if (releaseInside(add_zone_rect) or releaseInside(hdr_rect) or (!dropped_on_specific_row and releaseInside(fav_rect))) {
             action.* = .{ .add_bookmark = state.drag.first_dir_path };
             state.drag.clear();
-            dvui.dragEnd();
         }
+    } else if (dragging_bookmark and !dropped_on_specific_row and releaseInside(fav_rect) and state.bookmarks.items.items.len > 0) {
+        action.* = .{ .move_bookmark = .{ .id = state.drag.bookmark_id, .to_index = state.bookmarks.items.items.len - 1 } };
+        state.drag.clear();
     }
 }
 
@@ -179,8 +176,7 @@ fn handleBookmarkRowEvents(
 
         if (mouse.action == .press and mouse.button == .right) {
             const nat = mouse.p.toNatural();
-            state.menu.kind = .bookmark;
-            state.menu.at = .{ nat.x, nat.y };
+            state.menu.open(.bookmark, .{ nat.x, nat.y });
             state.menu.bookmark_id = bm.id;
             event.handled = true;
             return;
@@ -191,15 +187,12 @@ fn handleBookmarkRowEvents(
             return;
         }
         if (mouse.action == .press and mouse.button == .left and state.drag.kind == .none) {
-            dvui.dragPreStart(mouse.button, mouse.p, .{ .name = "fm_bookmark" });
+            state.drag.clear();
+            state.drag.kind = .pending_bookmark;
             state.drag.bookmark_id = bm.id;
-        }
-    }
-
-    if (state.drag.kind == .none and dvui.dragName("fm_bookmark")) {
-        if (dvui.dragging(dvui.currentWindow().mouse_pt, "fm_bookmark") != null and state.drag.bookmark_id == bm.id) {
-            state.drag.kind = .bookmark;
-            state.drag.label = Files.Text.init(bm.label) catch .{};
+            state.drag.bookmark_label = Files.Text.init(bm.label) catch .{};
+            state.drag.start_x = mouse.p.x;
+            state.drag.start_y = mouse.p.y;
         }
     }
 
@@ -209,11 +202,10 @@ fn handleBookmarkRowEvents(
             action.* = if (state.drag.copy_mode) .{ .drop_copy_to_folder = dest } else .{ .drop_to_folder = dest };
         } else |_| {}
         state.drag.clear();
-        dvui.dragEnd();
     } else if (state.drag.kind == .bookmark and state.drag.bookmark_id != bm.id and releaseInside(row_rect)) {
+        dropped_on_specific_row.* = true;
         action.* = .{ .move_bookmark = .{ .id = state.drag.bookmark_id, .to_index = idx } };
         state.drag.clear();
-        dvui.dragEnd();
     }
 }
 
@@ -233,8 +225,8 @@ fn renderTrashEntry(state: *browser.State, action: *?layout.Action) void {
         .max_size_content = .height(34),
         .padding = .{ .x = 10, .w = 10 },
         .margin = .{},
-        .border = if (dragging_entries) .all(1) else .{},
-        .color_border = .{ .color = C.danger },
+        .border = .all(1),
+        .color_border = .{ .color = if (dragging_entries) C.danger else dvui.Color.transparent },
         .corners = .all(radii.control),
         .background = true,
         .color_fill = .{ .color = if (selected) C.selected else C.surface },
@@ -289,8 +281,7 @@ fn renderTrashEntry(state: *browser.State, action: *?layout.Action) void {
     for (dvui.events()) |*event| {
         if (event.evt == .mouse and event.evt.mouse.action == .press and event.evt.mouse.button == .right and rect.contains(event.evt.mouse.p)) {
             const nat = event.evt.mouse.p.toNatural();
-            state.menu.kind = .trash_sidebar;
-            state.menu.at = .{ nat.x, nat.y };
+            state.menu.open(.trash_sidebar, .{ nat.x, nat.y });
             event.handled = true;
             return;
         }
@@ -299,7 +290,6 @@ fn renderTrashEntry(state: *browser.State, action: *?layout.Action) void {
     if (dragging_entries and releaseInside(rect)) {
         action.* = .drop_to_trash;
         state.drag.clear();
-        dvui.dragEnd();
     }
 }
 
@@ -518,8 +508,13 @@ fn sectionLabel(src: std.builtin.SourceLocation, label: []const u8, id: usize) v
     });
 }
 
-fn isMouseInRect(rect_out: *const dvui.Rect.Physical) bool {
-    return rect_out.contains(dvui.currentWindow().mouse_pt);
+fn hasLeftRelease() bool {
+    for (dvui.events()) |event| {
+        if (event.evt == .mouse and event.evt.mouse.action == .release and event.evt.mouse.button == .left) {
+            return true;
+        }
+    }
+    return false;
 }
 
 fn releaseInside(rect: dvui.Rect.Physical) bool {

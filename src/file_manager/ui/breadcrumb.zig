@@ -81,12 +81,14 @@ fn renderEditMode(state: *browser.State, action: *?layout.Action) void {
         .tag = "fm-address-input",
     });
 
-    if (state.address_edit.needs_focus) {
+    const just_focused = state.address_edit.needs_focus;
+    if (just_focused) {
         dvui.focusWidget(entry_data.id, null, null);
         state.address_edit.needs_focus = false;
     }
 
     if (res.enter_pressed) {
+        dvui.focusWidget(null, null, null);
         action.* = .{ .navigate_input = state.address_edit.textSlice() };
         return;
     }
@@ -94,19 +96,24 @@ fn renderEditMode(state: *browser.State, action: *?layout.Action) void {
     for (dvui.events()) |*event| {
         if (event.evt == .key and event.evt.key.action == .down and event.evt.key.code == .escape) {
             event.handle(@src(), &entry_data);
+            dvui.focusWidget(null, null, null);
             state.address_edit.cancel();
             return;
         }
     }
 
-    // Cancel edit mode if user clicks outside the address bar.
-    if (dvui.focusedWidgetId()) |focused| {
-        if (focused != entry_data.id and !state.address_edit.needs_focus) {
-            for (dvui.events()) |*event| {
-                if (event.evt == .mouse and event.evt.mouse.action == .press and !entry_data.borderRectScale().r.contains(event.evt.mouse.p)) {
-                    state.address_edit.cancel();
-                    break;
-                }
+    // Immediately exit edit mode once focus leaves the address bar or the user clicks outside it.
+    if (!just_focused) {
+        if (dvui.focusedWidgetId() != entry_data.id) {
+            state.address_edit.cancel();
+            return;
+        }
+        const entry_rect = entry_data.borderRectScale().r;
+        for (dvui.events()) |event| {
+            if (event.evt == .mouse and event.evt.mouse.action == .press and !entry_rect.contains(event.evt.mouse.p)) {
+                dvui.focusWidget(null, null, null);
+                state.address_edit.cancel();
+                return;
             }
         }
     }
@@ -149,8 +156,8 @@ fn renderBreadcrumbMode(state: *browser.State, action: *?layout.Action) void {
         if (visible_start > 0) {
             if (crumbButton(312, "…", false)) {
                 const pos = bar.data().borderRectScale().r;
-                state.menu.at = .{ pos.x / dvui.windowNaturalScale(), (pos.y + pos.h + 4) / dvui.windowNaturalScale() };
-                state.menu.kind = .breadcrumb_overflow;
+                const scale = dvui.windowNaturalScale();
+                state.menu.open(.breadcrumb_overflow, .{ pos.x / scale, (pos.y + pos.h + 4) / scale });
             }
             separatorIcon(313);
         }
@@ -180,7 +187,7 @@ fn renderBreadcrumbMode(state: *browser.State, action: *?layout.Action) void {
             .mouse => |mouse| {
                 if (mouse.action == .press and mouse.button == .right and bar_rect.contains(mouse.p)) {
                     event.handled = true;
-                    state.menu.kind = .none;
+                    state.menu.close();
                     state.address_edit.begin(state.currentLocation());
                     return;
                 }
