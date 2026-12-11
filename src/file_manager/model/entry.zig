@@ -1,6 +1,7 @@
 //! Arena-backed lightweight file/trash entries and index-based sorting/filtering.
 const std = @import("std");
 const Files = @import("file_operations");
+const device_mod = @import("../fs/device.zig");
 
 pub const Sort = Files.Sort;
 
@@ -15,6 +16,17 @@ pub const Entry = struct {
     size: u64 = 0,
     modified: i96 = 0,
     launcher: bool = false,
+    dev_major: u32 = 0,
+    dev_minor: u32 = 0,
+    has_dev_num: bool = false,
+    broken_link: bool = false,
+    link_target_is_dir: bool = false,
+    inaccessible: bool = false,
+    executable: bool = false,
+
+    pub fn isDesktopFile(self: *const Entry) bool {
+        return self.launcher or std.ascii.endsWithIgnoreCase(self.name, ".desktop");
+    }
 };
 
 pub const EntryList = struct {
@@ -55,6 +67,7 @@ pub const EntryList = struct {
                 if (desktop.icon) |value| icon = try alloc.dupe(u8, value);
                 launcher = desktop.kind == .application;
             }
+            const probe = device_mod.probeEntry(src.path.slice(), src.kind);
             self.items.appendAssumeCapacity(.{
                 .name = try alloc.dupe(u8, src.name.slice()),
                 .path = try alloc.dupe(u8, src.path.slice()),
@@ -63,6 +76,13 @@ pub const EntryList = struct {
                 .size = src.size,
                 .modified = src.modified,
                 .launcher = launcher,
+                .dev_major = probe.dev_major,
+                .dev_minor = probe.dev_minor,
+                .has_dev_num = probe.has_dev_num,
+                .broken_link = probe.broken_link,
+                .link_target_is_dir = probe.link_target_is_dir,
+                .inaccessible = probe.inaccessible,
+                .executable = probe.executable,
             });
         }
         self.truncated = listing.truncated;

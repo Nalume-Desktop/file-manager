@@ -7,6 +7,7 @@ const sel_mod = @import("selection.zig");
 const bm_mod = @import("bookmarks.zig");
 const vol_mod = @import("volumes.zig");
 const tabs_mod = @import("tabs.zig");
+const device_mod = @import("../fs/device.zig");
 
 pub const Text = Files.Text;
 pub const Sort = Files.Sort;
@@ -108,6 +109,7 @@ pub const Properties = struct {
     dir_file_count: usize = 0,
     dir_dir_count: usize = 0,
     dir_truncated: bool = false,
+    device_info: device_mod.DeviceInfo = .{},
 };
 
 pub const Dialog = struct {
@@ -298,6 +300,15 @@ pub const State = struct {
         return self.location.scheme == .trash;
     }
 
+    pub fn virtualFs(self: *const State) device_mod.VirtualFsKind {
+        if (self.isTrash()) return .none;
+        return device_mod.detectVirtualFs(self.location.path.slice());
+    }
+
+    pub fn isReadOnlyVirtualFs(self: *const State) bool {
+        return self.virtualFs().isReadOnlyKernelFs();
+    }
+
     pub fn querySlice(self: *const State) []const u8 {
         return std.mem.sliceTo(&self.search_buffer, 0);
     }
@@ -349,12 +360,20 @@ pub const State = struct {
         defer self.gpa.free(indices);
         if (indices.len == 0) return 0;
 
+        var copyable: usize = 0;
+        for (indices) |idx| {
+            if (!device_mod.isSpecial(self.entries.items.items[idx].kind)) copyable += 1;
+        }
+        if (copyable == 0) return 0;
+
         self.clipboard.clear();
         self.clipboard_revision +%= 1;
         self.clipboard.cut = cut;
         self.clipboard.revision = self.clipboard_revision;
         for (indices) |idx| {
-            const raw = self.entries.items.items[idx].path;
+            const entry = self.entries.items.items[idx];
+            if (device_mod.isSpecial(entry.kind)) continue;
+            const raw = entry.path;
             const path = Text.init(raw) catch continue;
             self.clipboard.paths.append(self.gpa, path) catch break;
             if (cut) {
@@ -365,7 +384,7 @@ pub const State = struct {
     }
 
     pub fn startNewFolderDialog(self: *State) void {
-        if (self.isTrash()) return;
+        if (self.isTrash() or self.isReadOnlyVirtualFs()) return;
         self.dialog.clearTargets();
         self.dialog.kind = .new_folder;
         self.dialog.parent_path = self.location.path;
@@ -374,7 +393,7 @@ pub const State = struct {
     }
 
     pub fn startNewFileDialog(self: *State) void {
-        if (self.isTrash()) return;
+        if (self.isTrash() or self.isReadOnlyVirtualFs()) return;
         self.dialog.clearTargets();
         self.dialog.kind = .new_file;
         self.dialog.parent_path = self.location.path;
@@ -424,7 +443,7 @@ pub const State = struct {
     }
 
     pub fn startRenameDialog(self: *State, entry_index: usize) void {
-        if (self.isTrash() or entry_index >= self.entries.items.items.len) return;
+        if (self.isTrash() or self.isReadOnlyVirtualFs() or entry_index >= self.entries.items.items.len) return;
         const item = self.entries.items.items[entry_index];
         self.dialog.clearTargets();
         self.dialog.kind = .rename;
@@ -435,7 +454,7 @@ pub const State = struct {
     }
 
     pub fn startTrashDialog(self: *State) void {
-        if (self.isTrash()) return;
+        if (self.isTrash() or self.isReadOnlyVirtualFs()) return;
         const indices = self.selection.ordered(self.gpa, self.entries.visible.items) catch return;
         defer self.gpa.free(indices);
         if (indices.len == 0) return;
@@ -459,6 +478,7 @@ pub const State = struct {
     }
 
     pub fn startDeletePermanentDialog(self: *State) void {
+        if (self.isReadOnlyVirtualFs()) return;
         const indices = self.selection.ordered(self.gpa, self.entries.visible.items) catch return;
         defer self.gpa.free(indices);
         if (indices.len == 0) return;
@@ -535,7 +555,7 @@ pub const State = struct {
         self.loading = false;
     }
 
-    pub fn applyProperties(self: *State, properties: Files.Properties, display_name: []const u8) void {
+    pub fn applyProperties(self: *State, properties: Files.Properties, device_info: device_mod.DeviceInfo, display_name: []const u8) void {
         self.dialog.clearTargets();
         self.dialog.kind = .properties;
         self.dialog.properties = .{
@@ -548,6 +568,7 @@ pub const State = struct {
             .inode = @intCast(properties.inode),
             .links = @intCast(properties.link_count),
             .dir_stats_loading = properties.entry.kind == .directory,
+            .device_info = device_info,
         };
     }
 

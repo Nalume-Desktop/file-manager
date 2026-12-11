@@ -5,6 +5,7 @@ const std = @import("std");
 const Files = @import("file_operations");
 const Launch = @import("desktop_launch");
 const loc = @import("../model/location.zig");
+const device_mod = @import("device.zig");
 
 pub const Text = Files.Text;
 pub const WakeFn = *const fn (?*anyopaque) void;
@@ -17,6 +18,8 @@ pub const Kind = enum {
     open,
     open_with,
     open_terminal,
+    run_in_terminal,
+    edit_as_text,
     create_directory,
     create_file,
     rename,
@@ -49,6 +52,8 @@ pub const Task = union(Kind) {
     open: Text,
     open_with: Files.OpenWith,
     open_terminal: Text,
+    run_in_terminal: Text,
+    edit_as_text: Text,
     create_directory: Files.CreateDirectory,
     create_file: Files.CreateDirectory,
     rename: Files.Rename,
@@ -109,11 +114,16 @@ pub const DirStats = struct {
     truncated: bool = false,
 };
 
+pub const PropertiesResult = struct {
+    properties: Files.Properties,
+    device: device_mod.DeviceInfo = .{},
+};
+
 pub const Payload = union(enum) {
     done: void,
     listing: Files.Listing,
     trash_listing: Files.TrashListing,
-    properties: Files.Properties,
+    properties: PropertiesResult,
     dir_stats: DirStats,
     empty_report: Files.EmptyReport,
     batch_report: struct { succeeded: usize, failed: usize, last_error: ?anyerror = null },
@@ -418,7 +428,12 @@ pub const Worker = struct {
         comp.payload = switch (res) {
             .listing => |l| .{ .listing = l },
             .trash_listing => |l| .{ .trash_listing = l },
-            .properties => |p| .{ .properties = p },
+            .properties => |p| .{
+                .properties = .{
+                    .properties = p,
+                    .device = device_mod.inspect(self.io, p.entry.path.slice(), p.entry.kind),
+                },
+            },
             else => .{ .done = {} },
         };
         return comp;
@@ -445,6 +460,16 @@ pub const Worker = struct {
             },
             .open_terminal => |dir_path| {
                 self.openTerminal(dir_path.slice()) catch |err| {
+                    comp.error_code = err;
+                };
+            },
+            .run_in_terminal => |file_path| {
+                self.runInTerminal(file_path.slice()) catch |err| {
+                    comp.error_code = err;
+                };
+            },
+            .edit_as_text => |file_path| {
+                self.editAsText(file_path.slice()) catch |err| {
                     comp.error_code = err;
                 };
             },
@@ -676,6 +701,96 @@ pub const Worker = struct {
             }
         }
         return error.TerminalUnavailable;
+    }
+
+    fn runInTerminal(self: *Worker, file_path: []const u8) !void {
+        const file_text = try Text.init(file_path);
+        try Launch.validatePath(&file_text, true);
+        const parent = std.fs.path.dirname(file_path) orelse "/";
+
+        const candidates = [_]?[]const u8{
+            self.env.terminal,
+            "xdg-terminal-exec",
+            "foot",
+            "alacritty",
+            "kitty",
+            "wezterm",
+            "gnome-terminal",
+            "konsole",
+            "xterm",
+        };
+        var dir = try std.Io.Dir.cwd().openDir(self.io, parent, .{});
+        defer dir.close(self.io);
+
+        for (candidates) |maybe_term| {
+            const term = maybe_term orelse continue;
+            if (term.len == 0) continue;
+            const script =
+                \\command -v "$1" >/dev/null 2>&1 || exit 127
+                \\cmd='sh -c "\"$1\"; code=$?; printf \"\n[退出码 %d，按回车关闭...] \" \"$code\"; read _" _ "$2"'
+                \\case "$1" in
+                \\  wezterm) (setsid "$1" start -- sh -c '"$1"; code=$?; printf "\n[退出码 %d，按回车关闭...] " "$code"; read _' _ "$2" >/dev/null 2>&1 </dev/null &) ;;
+                \\  gnome-terminal) (setsid "$1" -- sh -c '"$1"; code=$?; printf "\n[退出码 %d，按回车关闭...] " "$code"; read _' _ "$2" >/dev/null 2>&1 </dev/null &) ;;
+                \\  alacritty|konsole|xterm) (setsid "$1" -e sh -c '"$1"; code=$?; printf "\n[退出码 %d，按回车关闭...] " "$code"; read _' _ "$2" >/dev/null 2>&1 </dev/null &) ;;
+                \\  *) (setsid "$1" sh -c '"$1"; code=$?; printf "\n[退出码 %d，按回车关闭...] " "$code"; read _' _ "$2" >/dev/null 2>&1 </dev/null &) ;;
+                \\esac
+            ;
+            var child = std.process.spawn(self.io, .{
+                .argv = &.{ "/bin/sh", "-c", script, "_", term, file_path },
+                .cwd = .{ .dir = dir },
+                .stdin = .ignore,
+                .stdout = .ignore,
+                .stderr = .ignore,
+            }) catch continue;
+            const status = child.wait(self.io) catch continue;
+            switch (status) {
+                .exited => |code| if (code == 0) return,
+                else => {},
+            }
+        }
+        return error.TerminalUnavailable;
+    }
+
+    fn editAsText(self: *Worker, file_path: []const u8) !void {
+        const file_text = try Text.init(file_path);
+        try Launch.validatePath(&file_text, true);
+        const parent = std.fs.path.dirname(file_path) orelse "/";
+        var dir = try std.Io.Dir.cwd().openDir(self.io, parent, .{});
+        defer dir.close(self.io);
+
+        const gui_editors = [_][]const u8{
+            "gnome-text-editor",
+            "kate",
+            "gedit",
+            "mousepad",
+            "xed",
+            "code",
+            "codium",
+            "zed",
+            "subl",
+        };
+        for (gui_editors) |editor| {
+            var child = std.process.spawn(self.io, .{
+                .argv = &.{
+                    "/bin/sh",
+                    "-c",
+                    "command -v \"$1\" >/dev/null 2>&1 || exit 127; (setsid \"$1\" \"$2\" >/dev/null 2>&1 </dev/null &)",
+                    "_",
+                    editor,
+                    file_path,
+                },
+                .cwd = .{ .dir = dir },
+                .stdin = .ignore,
+                .stdout = .ignore,
+                .stderr = .ignore,
+            }) catch continue;
+            const status = child.wait(self.io) catch continue;
+            switch (status) {
+                .exited => |code| if (code == 0) return,
+                else => {},
+            }
+        }
+        return error.FileNotFound;
     }
 
     fn computeDirStats(self: *Worker, path_text: Text) DirStats {

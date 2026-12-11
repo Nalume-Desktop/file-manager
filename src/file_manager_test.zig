@@ -15,6 +15,7 @@ const tabs_mod = @import("file_manager/model/tabs.zig");
 const browser = @import("file_manager/model/state.zig");
 const mounts = @import("file_manager/fs/mounts.zig");
 const apps_mod = @import("file_manager/fs/apps.zig");
+const device_mod = @import("file_manager/fs/device.zig");
 const provider = @import("file_manager/fs/provider.zig");
 const worker_mod = @import("file_manager/fs/worker.zig");
 const vol_worker_mod = @import("file_manager/fs/volume_worker.zig");
@@ -34,6 +35,7 @@ test {
     _ = tabs_mod;
     _ = mounts;
     _ = apps_mod;
+    _ = device_mod;
     _ = provider;
     _ = worker_mod;
     _ = vol_worker_mod;

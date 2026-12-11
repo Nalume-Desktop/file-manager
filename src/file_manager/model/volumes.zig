@@ -63,6 +63,22 @@ pub const VolumeList = struct {
         }
         return best;
     }
+
+    pub fn findByDevice(self: *const VolumeList, device_path: []const u8) ?Volume {
+        if (device_path.len == 0) return null;
+        for (self.items.items) |vol| {
+            if (std.mem.eql(u8, vol.device, device_path)) return vol;
+        }
+        return null;
+    }
+
+    pub fn findByMountPoint(self: *const VolumeList, mount_point: []const u8) ?Volume {
+        if (mount_point.len == 0) return null;
+        for (self.items.items) |vol| {
+            if (std.mem.eql(u8, vol.mount_point, mount_point)) return vol;
+        }
+        return null;
+    }
 };
 
 fn pathMatchesMount(path: []const u8, mount_point: []const u8) bool {
@@ -100,4 +116,10 @@ test "VolumeList findForPath selects deepest matching mount" {
     try std.testing.expectEqualStrings("数据盘", match.label);
     const root_match = vols.findForPath("/mnt/data2/file").?;
     try std.testing.expectEqualStrings("系统盘", root_match.label);
+    const dev_match = vols.findByDevice("/dev/sda1").?;
+    try std.testing.expectEqualStrings("/mnt/data", dev_match.mount_point);
+    try std.testing.expect(vols.findByDevice("/dev/null") == null);
+    const mp_match = vols.findByMountPoint("/mnt/data").?;
+    try std.testing.expectEqualStrings("/dev/sda1", mp_match.device);
+    try std.testing.expect(vols.findByMountPoint("/mnt/data/sub") == null);
 }

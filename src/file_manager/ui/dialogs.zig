@@ -6,7 +6,9 @@ const icons = @import("system_icons");
 const Theme = @import("nalume_ui").theme;
 const Components = @import("nalume_ui").components;
 const browser = @import("../model/state.zig");
+const vol_mod = @import("../model/volumes.zig");
 const apps_mod = @import("../fs/apps.zig");
+const device_mod = @import("../fs/device.zig");
 const layout = @import("layout.zig");
 
 const C = &Theme.colors;
@@ -51,7 +53,7 @@ pub fn render(state: *browser.State, frame: layout.Frame, action: *?layout.Actio
         .confirm_trash => renderConfirmDialog(state, action, "移到回收站", "确定要将所选项目移到回收站吗？", "移到回收站", .danger, .trash_selected),
         .confirm_delete => renderConfirmDialog(state, action, "彻底删除", "此操作不可恢复，确定要彻底删除所选项目吗？", "彻底删除", .danger, if (state.isTrash()) .delete_trash_selected else .delete_permanent_selected),
         .confirm_empty => renderConfirmDialog(state, action, "清空回收站", "确定要永久清空回收站中的所有项目吗？", "清空回收站", .danger, .empty_trash),
-        .properties => renderPropertiesDialog(state),
+        .properties => renderPropertiesDialog(state, action),
         .open_with => renderOpenWithDialog(state, frame, action),
         .rename_bookmark => renderRenameBookmarkDialog(state, action),
     }
@@ -200,38 +202,122 @@ fn renderConfirmDialog(
     }
 }
 
-fn renderPropertiesDialog(state: *browser.State) void {
+fn renderPropertiesDialog(state: *browser.State, action: *?layout.Action) void {
     const p = state.dialog.properties;
-    Components.sectionTitle(@src(), "属性", .{ .id_extra = 992, .margin = .{ .h = 12 } });
+    const is_special = device_mod.isSpecial(p.kind);
+    const is_dev = device_mod.isDevice(p.kind);
+    const title = if (is_dev) "设备详情" else if (is_special) "特殊文件属性" else "属性";
+    Components.sectionTitle(@src(), title, .{ .id_extra = 992, .margin = .{ .h = 12 } });
 
     var sbuf: [32]u8 = undefined;
     var tbuf: [32]u8 = undefined;
     var pbuf: [10]u8 = undefined;
+    var perm_full_buf: [11]u8 = undefined;
     var ibuf: [32]u8 = undefined;
     var dir_size_buf: [96]u8 = undefined;
-    const size_str: []const u8 = if (p.kind == .directory) blk: {
-        if (p.dir_stats_loading) break :blk "正在计算...";
-        var bbuf: [32]u8 = undefined;
-        const bytes_s = layout.formatSize(p.dir_total_bytes, &bbuf);
-        const suffix = if (p.dir_truncated) "+" else "";
-        break :blk std.fmt.bufPrint(&dir_size_buf, "{s}{s}（{d} 个文件，{d} 个文件夹）", .{
-            bytes_s,
-            suffix,
-            p.dir_file_count,
-            p.dir_dir_count,
-        }) catch bytes_s;
-    } else layout.formatSize(p.size, &sbuf);
     const time_str = layout.formatModified(p.modified, &tbuf);
-    const perm_str = layout.formatPermissions(p.permissions, &pbuf);
+    const perm_rwx = layout.formatPermissions(p.permissions, &pbuf);
+    perm_full_buf[0] = switch (p.kind) {
+        .directory => 'd',
+        .sym_link => 'l',
+        .block_device => 'b',
+        .character_device => 'c',
+        .named_pipe => 'p',
+        .unix_domain_socket => 's',
+        else => '-',
+    };
+    @memcpy(perm_full_buf[1..10], perm_rwx);
+    const perm_str = perm_full_buf[0..10];
     const inode_str = std.fmt.bufPrint(&ibuf, "{d} (链接 {d})", .{ p.inode, p.links }) catch "";
 
+    const mounted_vol = if (p.kind == .block_device) state.volumes.findByDevice(p.path.slice()) else null;
+    const dir_mount_vol = if (p.kind == .directory) state.volumes.findByMountPoint(p.path.slice()) else null;
+
     propRow(993, "名称", p.name.slice());
-    propRow(994, "类型", browser.State.kindLabel(p.kind));
+    propRow(994, "类型", if (p.kind == .sym_link and p.device_info.link_broken) "符号链接（目标不存在）" else browser.State.kindLabel(p.kind));
     propRow(995, "位置", p.path.slice());
-    propRow(996, "大小", size_str);
-    propRow(997, "修改时间", time_str);
-    propRow(998, "权限", perm_str);
-    propRow(999, "索引节点", inode_str);
+
+    if (is_special) {
+        const dev = &p.device_info;
+        if (dev.has_rdev) {
+            var dbuf: [32]u8 = undefined;
+            propRow(1003, "设备号", device_mod.formatDevNum(dev.major, dev.minor, &dbuf));
+        }
+        if (dev.block_bytes) |bytes| {
+            var cap_buf: [32]u8 = undefined;
+            propRow(1004, "设备容量", vol_mod.formatCapacity(bytes, &cap_buf));
+        }
+        if (dev.modelSlice().len > 0) {
+            propRow(1005, "硬件型号", dev.modelSlice());
+        }
+        const sub = dev.subsystemSlice();
+        const drv = dev.driverSlice();
+        if (sub.len > 0 or drv.len > 0) {
+            var sd_buf: [140]u8 = undefined;
+            const sd_str = if (sub.len > 0 and drv.len > 0)
+                std.fmt.bufPrint(&sd_buf, "{s} / {s}", .{ sub, drv }) catch sub
+            else if (sub.len > 0)
+                sub
+            else
+                drv;
+            propRow(1006, "子系统 / 驱动", sd_str);
+        }
+        if (mounted_vol) |vol| {
+            var mbuf: [256]u8 = undefined;
+            const mstr = if (vol.fs_type.len > 0)
+                std.fmt.bufPrint(&mbuf, "{s} ({s})", .{ vol.mount_point, vol.fs_type }) catch vol.mount_point
+            else
+                vol.mount_point;
+            propRow(1007, "挂载点", mstr);
+        }
+        if (dev.ipc_hint.len > 0) {
+            propRow(1008, "通信类型", dev.ipc_hint);
+        }
+        if (dev.has_owner and dev.ownerSlice().len > 0) {
+            propRow(1009, "所有者", dev.ownerSlice());
+        }
+        propRow(998, "权限", perm_str);
+        propRow(997, "修改时间", time_str);
+        propRow(999, "索引节点", inode_str);
+    } else {
+        const dev = &p.device_info;
+        if (p.kind == .sym_link and dev.linkTargetSlice().len > 0) {
+            propRow(1003, "链接目标", dev.linkTargetSlice());
+        }
+        if (dir_mount_vol) |vol| {
+            if (vol.device.len > 0) propRow(1004, "挂载设备", vol.device);
+            if (vol.fs_type.len > 0) propRow(1005, "文件系统", vol.fs_type);
+            if (vol.total > 0) {
+                var ubuf: [32]u8 = undefined;
+                var tot_buf: [32]u8 = undefined;
+                var cbuf: [96]u8 = undefined;
+                const cap_str = std.fmt.bufPrint(&cbuf, "已用 {s} / 共 {s}", .{
+                    vol_mod.formatCapacity(vol.used(), &ubuf),
+                    vol_mod.formatCapacity(vol.total, &tot_buf),
+                }) catch "";
+                propRow(1006, "挂载点容量", cap_str);
+            }
+        }
+        const size_str: []const u8 = if (p.kind == .directory) blk: {
+            if (p.dir_stats_loading) break :blk "正在计算...";
+            var bbuf: [32]u8 = undefined;
+            const bytes_s = layout.formatSize(p.dir_total_bytes, &bbuf);
+            const suffix = if (p.dir_truncated) "+" else "";
+            break :blk std.fmt.bufPrint(&dir_size_buf, "{s}{s}（{d} 个文件，{d} 个文件夹）", .{
+                bytes_s,
+                suffix,
+                p.dir_file_count,
+                p.dir_dir_count,
+            }) catch bytes_s;
+        } else layout.formatSize(p.size, &sbuf);
+        propRow(996, "大小", size_str);
+        if (dev.has_owner and dev.ownerSlice().len > 0) {
+            propRow(1009, "所有者", dev.ownerSlice());
+        }
+        propRow(998, "权限", perm_str);
+        propRow(997, "修改时间", time_str);
+        propRow(999, "索引节点", inode_str);
+    }
 
     var actions = dvui.box(@src(), .{ .dir = .horizontal }, .{
         .id_extra = 1001,
@@ -240,6 +326,24 @@ fn renderPropertiesDialog(state: *browser.State) void {
         .role = .none,
     });
     defer actions.deinit();
+    if (mounted_vol) |vol| {
+        if (Components.button(@src(), "打开挂载点", .{ .tone = .neutral }, .{ .id_extra = 10011, .margin = .{ .w = 8 } })) {
+            if (Files.Text.init(vol.mount_point)) |mp| action.* = .{ .navigate = mp } else |_| {}
+            state.closeDialog();
+            return;
+        }
+    }
+    if (p.kind == .sym_link and !p.device_info.link_broken and p.device_info.linkTargetSlice().len > 0) {
+        if (Components.button(@src(), "跳转到目标位置", .{ .tone = .neutral }, .{ .id_extra = 10012, .margin = .{ .w = 8 } })) {
+            var resolved_buf: [std.fs.max_path_bytes]u8 = undefined;
+            if (device_mod.resolveSymlinkTargetPath(p.path.slice(), &resolved_buf)) |resolved| {
+                const nav_target = if (p.device_info.link_target_is_dir) resolved else (std.fs.path.dirname(resolved) orelse "/");
+                if (Files.Text.init(nav_target)) |mp| action.* = .{ .navigate = mp } else |_| {}
+            }
+            state.closeDialog();
+            return;
+        }
+    }
     if (Components.button(@src(), "确定", .{ .tone = .primary }, .{ .id_extra = 1002, .tag = "fm-dialog-ok-btn" })) {
         state.closeDialog();
     }

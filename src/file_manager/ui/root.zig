@@ -6,6 +6,7 @@ const Theme = @import("nalume_ui").theme;
 const Components = @import("nalume_ui").components;
 const browser = @import("../model/state.zig");
 const vol_mod = @import("../model/volumes.zig");
+const device_mod = @import("../fs/device.zig");
 const layout = @import("layout.zig");
 const sidebar = @import("sidebar.zig");
 const tabs_ui = @import("tabs.zig");
@@ -64,6 +65,8 @@ fn renderContent(state: *browser.State, frame: layout.Frame, action: *?layout.Ac
     layout.renderDivider(@src(), 290);
     if (state.isTrash()) {
         renderTrashBanner(state, action);
+    } else if (state.virtualFs() != .none) {
+        renderVirtualFsBanner(state.virtualFs());
     }
     renderStats(state);
     listing.render(state, frame, action);
@@ -131,6 +134,44 @@ fn renderTrashBanner(state: *browser.State, action: *?layout.Action) void {
     })) {
         state.startEmptyTrashDialog();
     }
+}
+
+fn renderVirtualFsBanner(vfs: device_mod.VirtualFsKind) void {
+    var banner = dvui.box(@src(), .{ .dir = .horizontal }, .{
+        .id_extra = 289,
+        .expand = .horizontal,
+        .min_size_content = .{ .h = 34 },
+        .max_size_content = .height(34),
+        .padding = .{ .x = 12, .w = 12 },
+        .margin = .{ .h = 6 },
+        .background = true,
+        .color_fill = .{ .color = C.raised },
+        .border = .all(1),
+        .color_border = .{ .color = C.border },
+        .corners = .all(radii.control),
+        .tag = "fm-vfs-banner",
+        .role = .none,
+    });
+    defer banner.deinit();
+
+    dvui.icon(@src(), "vfs-info", dvui.entypo.info, .{}, .{
+        .id_extra = 2891,
+        .min_size_content = .all(14),
+        .max_size_content = .all(14),
+        .gravity_y = 0.5,
+        .margin = .{ .w = 8 },
+        .color_text = .{ .color = C.accent },
+        .role = .none,
+    });
+    dvui.labelNoFmt(@src(), vfs.label(), .{ .ellipsize = true, .align_y = 0.5 }, .{
+        .id_extra = 2892,
+        .expand = .horizontal,
+        .gravity_y = 0.5,
+        .padding = .{},
+        .margin = .{},
+        .font = Theme.font(.caption),
+        .color_text = .{ .color = C.muted },
+    });
 }
 
 fn renderStats(state: *browser.State) void {

@@ -44,6 +44,9 @@ pub const Action = union(enum) {
     move_bookmark: struct { id: u64, to_index: usize },
     properties: usize,
     open_terminal,
+    run_in_terminal: usize,
+    edit_as_text: usize,
+    jump_to_link_target: usize,
     copy_path: usize,
     new_tab,
     open_in_new_tab: Files.Text,
@@ -232,6 +235,15 @@ pub fn formatPermissions(mode: u32, buffer: *[10]u8) []const u8 {
     for (bits, 0..) |bit, i| {
         buffer[i] = if ((mode & bit) != 0) chars[i] else '-';
     }
+    if ((mode & 0o4000) != 0) {
+        buffer[2] = if ((mode & 0o100) != 0) 's' else 'S';
+    }
+    if ((mode & 0o2000) != 0) {
+        buffer[5] = if ((mode & 0o010) != 0) 's' else 'S';
+    }
+    if ((mode & 0o1000) != 0) {
+        buffer[8] = if ((mode & 0o001) != 0) 't' else 'T';
+    }
     buffer[9] = 0;
     return buffer[0..9];
 }
@@ -268,6 +280,11 @@ test "ColumnLayout computes positive name width and formatPermissions formats mo
     var pbuf: [10]u8 = undefined;
     try std.testing.expectEqualStrings("rwxr-xr-x", formatPermissions(0o755, &pbuf));
     try std.testing.expectEqualStrings("rw-r--r--", formatPermissions(0o644, &pbuf));
+    try std.testing.expectEqualStrings("rwsr-xr-x", formatPermissions(0o4755, &pbuf));
+    try std.testing.expectEqualStrings("rwSr--r--", formatPermissions(0o4644, &pbuf));
+    try std.testing.expectEqualStrings("rwxr-sr-x", formatPermissions(0o2755, &pbuf));
+    try std.testing.expectEqualStrings("rwxrwxrwt", formatPermissions(0o1777, &pbuf));
+    try std.testing.expectEqualStrings("rw-rw-rwT", formatPermissions(0o1666, &pbuf));
 }
 
 test "iconKey canonicalizes directories and regular files by extension" {

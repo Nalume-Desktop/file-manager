@@ -5,6 +5,7 @@ const Files = @import("file_operations");
 const Theme = @import("nalume_ui").theme;
 const Components = @import("nalume_ui").components;
 const browser = @import("../model/state.zig");
+const device_mod = @import("../fs/device.zig");
 const layout = @import("layout.zig");
 const breadcrumb = @import("breadcrumb.zig");
 
@@ -94,19 +95,76 @@ fn renderItemMenu(state: *browser.State, action: *?layout.Action) void {
         return;
     }
 
-    if (sel_count <= 1) {
-        if (Components.menuRow(@src(), "打开", .{ .icon = dvui.entypo.folder, .height = 36 }, .{ .id_extra = 910 })) {
-            action.* = .{ .open = idx };
+    if (sel_count <= 1 and device_mod.isSpecial(item.kind)) {
+        if (item.kind == .block_device) {
+            if (state.volumes.findByDevice(item.path)) |vol| {
+                if (Components.menuRow(@src(), "打开挂载点", .{ .icon = dvui.entypo.drive, .height = 36 }, .{ .id_extra = 9103 })) {
+                    if (Files.Text.init(vol.mount_point)) |p| action.* = .{ .navigate = p } else |_| {}
+                    state.menu.kind = .none;
+                }
+                if (Components.menuRow(@src(), "在新标签页中打开挂载点", .{ .icon = dvui.entypo.plus, .height = 36 }, .{ .id_extra = 9104 })) {
+                    if (Files.Text.init(vol.mount_point)) |p| action.* = .{ .open_in_new_tab = p } else |_| {}
+                    state.menu.kind = .none;
+                }
+            }
+        }
+        const detail_label = if (device_mod.isDevice(item.kind)) "设备详情" else "属性";
+        if (Components.menuRow(@src(), detail_label, .{ .icon = dvui.entypo.info, .height = 36 }, .{ .id_extra = 918 })) {
+            action.* = .{ .properties = idx };
             state.menu.kind = .none;
         }
-        if (item.kind == .directory) {
-            if (Components.menuRow(@src(), "在新标签页中打开", .{ .icon = dvui.entypo.plus, .height = 36 }, .{ .id_extra = 9101 })) {
-                if (Files.Text.init(item.path)) |p| action.* = .{ .open_in_new_tab = p } else |_| {}
+        if (Components.menuRow(@src(), "复制路径", .{ .icon = dvui.entypo.link, .height = 36 }, .{ .id_extra = 917 })) {
+            action.* = .{ .copy_path = idx };
+            state.menu.kind = .none;
+        }
+        if (Components.menuRow(@src(), "在此打开终端", .{ .icon = dvui.entypo.code, .height = 36 }, .{ .id_extra = 9105 })) {
+            action.* = .open_terminal;
+            state.menu.kind = .none;
+        }
+        return;
+    }
+
+    const ro_vfs = state.isReadOnlyVirtualFs();
+
+    if (sel_count <= 1) {
+        if (item.isDesktopFile()) {
+            if (Components.menuRow(@src(), "运行", .{ .icon = dvui.entypo.forward, .height = 36 }, .{ .id_extra = 910 })) {
+                action.* = .{ .open = idx };
                 state.menu.kind = .none;
             }
-        } else {
-            if (Components.menuRow(@src(), "打开方式...", .{ .icon = dvui.entypo.forward, .height = 36 }, .{ .id_extra = 9102 })) {
+            if (Components.menuRow(@src(), "以文本编辑", .{ .icon = dvui.entypo.pencil, .height = 36 }, .{ .id_extra = 9106 })) {
+                action.* = .{ .edit_as_text = idx };
+                state.menu.kind = .none;
+            }
+            if (Components.menuRow(@src(), "打开方式...", .{ .icon = dvui.entypo.documents, .height = 36 }, .{ .id_extra = 9102 })) {
                 state.startOpenWithDialog(idx);
+            }
+        } else {
+            if (Components.menuRow(@src(), "打开", .{ .icon = dvui.entypo.folder, .height = 36 }, .{ .id_extra = 910 })) {
+                action.* = .{ .open = idx };
+                state.menu.kind = .none;
+            }
+            if (item.kind == .sym_link) {
+                if (Components.menuRow(@src(), "跳转到目标位置", .{ .icon = dvui.entypo.forward, .enabled = !item.broken_link, .height = 36 }, .{ .id_extra = 9107 })) {
+                    action.* = .{ .jump_to_link_target = idx };
+                    state.menu.kind = .none;
+                }
+            }
+            if (item.kind == .directory or (item.kind == .sym_link and item.link_target_is_dir and !item.broken_link)) {
+                if (Components.menuRow(@src(), "在新标签页中打开", .{ .icon = dvui.entypo.plus, .height = 36 }, .{ .id_extra = 9101 })) {
+                    if (Files.Text.init(item.path)) |p| action.* = .{ .open_in_new_tab = p } else |_| {}
+                    state.menu.kind = .none;
+                }
+            } else {
+                if (item.kind == .file and item.executable) {
+                    if (Components.menuRow(@src(), "在终端中运行", .{ .icon = dvui.entypo.code, .height = 36 }, .{ .id_extra = 9108 })) {
+                        action.* = .{ .run_in_terminal = idx };
+                        state.menu.kind = .none;
+                    }
+                }
+                if (Components.menuRow(@src(), "打开方式...", .{ .icon = dvui.entypo.forward, .height = 36 }, .{ .id_extra = 9102 })) {
+                    state.startOpenWithDialog(idx);
+                }
             }
         }
     }
@@ -114,17 +172,21 @@ fn renderItemMenu(state: *browser.State, action: *?layout.Action) void {
         action.* = .copy_selected;
         state.menu.kind = .none;
     }
-    if (Components.menuRow(@src(), "剪切", .{ .icon = dvui.entypo.scissors, .height = 36 }, .{ .id_extra = 912 })) {
-        action.* = .cut_selected;
-        state.menu.kind = .none;
-    }
-    if (Components.menuRow(@src(), "创建副本", .{ .icon = dvui.entypo.documents, .height = 36 }, .{ .id_extra = 919 })) {
-        action.* = .duplicate_selected;
-        state.menu.kind = .none;
+    if (!ro_vfs) {
+        if (Components.menuRow(@src(), "剪切", .{ .icon = dvui.entypo.scissors, .height = 36 }, .{ .id_extra = 912 })) {
+            action.* = .cut_selected;
+            state.menu.kind = .none;
+        }
+        if (Components.menuRow(@src(), "创建副本", .{ .icon = dvui.entypo.documents, .height = 36 }, .{ .id_extra = 919 })) {
+            action.* = .duplicate_selected;
+            state.menu.kind = .none;
+        }
     }
     if (sel_count <= 1) {
-        if (Components.menuRow(@src(), "重命名", .{ .icon = dvui.entypo.pencil, .height = 36 }, .{ .id_extra = 913 })) {
-            state.startRenameDialog(idx);
+        if (!ro_vfs) {
+            if (Components.menuRow(@src(), "重命名", .{ .icon = dvui.entypo.pencil, .height = 36 }, .{ .id_extra = 913 })) {
+                state.startRenameDialog(idx);
+            }
         }
         if (item.kind == .directory) {
             if (Components.menuRow(@src(), "添加到收藏夹", .{ .icon = dvui.entypo.star, .height = 36 }, .{ .id_extra = 914 })) {
@@ -133,11 +195,13 @@ fn renderItemMenu(state: *browser.State, action: *?layout.Action) void {
             }
         }
     }
-    if (Components.menuRow(@src(), "移到回收站", .{ .icon = dvui.entypo.trash, .height = 36 }, .{ .id_extra = 915 })) {
-        state.startTrashDialog();
-    }
-    if (Components.menuRow(@src(), "彻底删除", .{ .icon = dvui.entypo.circle_with_cross, .height = 36 }, .{ .id_extra = 916 })) {
-        state.startDeletePermanentDialog();
+    if (!ro_vfs) {
+        if (Components.menuRow(@src(), "移到回收站", .{ .icon = dvui.entypo.trash, .height = 36 }, .{ .id_extra = 915 })) {
+            state.startTrashDialog();
+        }
+        if (Components.menuRow(@src(), "彻底删除", .{ .icon = dvui.entypo.circle_with_cross, .height = 36 }, .{ .id_extra = 916 })) {
+            state.startDeletePermanentDialog();
+        }
     }
     if (sel_count <= 1) {
         if (Components.menuRow(@src(), "复制路径", .{ .icon = dvui.entypo.link, .height = 36 }, .{ .id_extra = 917 })) {
@@ -164,13 +228,14 @@ fn renderBackgroundMenu(state: *browser.State, action: *?layout.Action) void {
         return;
     }
 
-    if (Components.menuRow(@src(), "新建文件夹", .{ .icon = dvui.entypo.folder, .height = 36 }, .{ .id_extra = 922 })) {
+    const ro_vfs = state.isReadOnlyVirtualFs();
+    if (Components.menuRow(@src(), "新建文件夹", .{ .icon = dvui.entypo.folder, .enabled = !ro_vfs, .height = 36 }, .{ .id_extra = 922 })) {
         state.startNewFolderDialog();
     }
-    if (Components.menuRow(@src(), "新建文件", .{ .icon = dvui.entypo.document, .height = 36 }, .{ .id_extra = 923 })) {
+    if (Components.menuRow(@src(), "新建文件", .{ .icon = dvui.entypo.document, .enabled = !ro_vfs, .height = 36 }, .{ .id_extra = 923 })) {
         state.startNewFileDialog();
     }
-    const can_paste = state.clipboard.paths.items.len > 0;
+    const can_paste = !ro_vfs and state.clipboard.paths.items.len > 0;
     if (Components.menuRow(@src(), "粘贴", .{ .icon = dvui.entypo.clipboard, .enabled = can_paste, .height = 36 }, .{ .id_extra = 924 })) {
         action.* = .paste;
         state.menu.kind = .none;

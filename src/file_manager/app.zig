@@ -16,6 +16,7 @@ const loc = @import("model/location.zig");
 const settings_mod = @import("model/settings.zig");
 const mounts = @import("fs/mounts.zig");
 const apps_mod = @import("fs/apps.zig");
+const device_mod = @import("fs/device.zig");
 const worker_mod = @import("fs/worker.zig");
 const vol_worker_mod = @import("fs/volume_worker.zig");
 const watcher_mod = @import("fs/watcher.zig");
@@ -331,9 +332,10 @@ const App = struct {
             },
             .stat => {
                 if (comp.payload == .properties) {
-                    const props = comp.payload.properties;
+                    const res = comp.payload.properties;
+                    const props = res.properties;
                     const name = std.fs.path.basename(props.entry.path.slice());
-                    self.state.applyProperties(props, name);
+                    self.state.applyProperties(props, res.device, name);
                     if (props.entry.kind == .directory) {
                         self.worker.submitBrowse(.{
                             .id = self.nextId(),
@@ -400,7 +402,7 @@ const App = struct {
                 self.state.notify(self.nowMs(), "已清空回收站");
                 if (self.state.isTrash()) self.requestScan();
             },
-            .open, .open_with, .open_terminal => {},
+            .open, .open_with, .open_terminal, .run_in_terminal, .edit_as_text => {},
         }
     }
 
@@ -483,14 +485,22 @@ const App = struct {
                     var buf: [48]u8 = undefined;
                     const msg = std.fmt.bufPrint(&buf, "已复制 {d} 个项目", .{count}) catch "";
                     self.state.notify(self.nowMs(), msg);
+                } else if (self.state.selection.count() > 0) {
+                    self.state.notify(self.nowMs(), "无法复制设备或特殊文件");
                 }
             },
             .cut_selected => {
+                if (self.state.isReadOnlyVirtualFs()) {
+                    self.state.notify(self.nowMs(), "内核虚拟文件系统不支持剪切操作");
+                    return;
+                }
                 const count = self.state.stashSelection(true);
                 if (count > 0) {
                     var buf: [48]u8 = undefined;
                     const msg = std.fmt.bufPrint(&buf, "已剪切 {d} 个项目", .{count}) catch "";
                     self.state.notify(self.nowMs(), msg);
+                } else if (self.state.selection.count() > 0) {
+                    self.state.notify(self.nowMs(), "无法剪切设备或特殊文件");
                 }
             },
             .paste => self.pasteClipboard(),
@@ -537,6 +547,34 @@ const App = struct {
             .open_terminal => {
                 if (!self.state.isTrash()) {
                     self.submitOpOrNotify(.{ .id = self.nextId(), .task = .{ .open_terminal = self.state.location.path } });
+                }
+            },
+            .run_in_terminal => |idx| {
+                if (!self.state.isTrash() and idx < self.state.entries.items.items.len) {
+                    const p = Files.Text.init(self.state.entries.items.items[idx].path) catch return;
+                    self.submitOpOrNotify(.{ .id = self.nextId(), .task = .{ .run_in_terminal = p } });
+                }
+            },
+            .edit_as_text => |idx| {
+                if (!self.state.isTrash() and idx < self.state.entries.items.items.len) {
+                    const p = Files.Text.init(self.state.entries.items.items[idx].path) catch return;
+                    self.submitOpOrNotify(.{ .id = self.nextId(), .task = .{ .edit_as_text = p } });
+                }
+            },
+            .jump_to_link_target => |idx| {
+                if (!self.state.isTrash() and idx < self.state.entries.items.items.len) {
+                    const item = self.state.entries.items.items[idx];
+                    var tbuf: [std.fs.max_path_bytes]u8 = undefined;
+                    if (device_mod.resolveSymlinkTargetPath(item.path, &tbuf)) |resolved| {
+                        if (device_mod.isTargetDirectory(resolved)) {
+                            self.navigateTo(loc.Location.local(resolved), true);
+                        } else {
+                            const parent = std.fs.path.dirname(resolved) orelse "/";
+                            self.navigateTo(loc.Location.local(parent), true);
+                        }
+                    } else {
+                        self.state.notify(self.nowMs(), "无法解析符号链接目标");
+                    }
                 }
             },
             .copy_path => |idx| {
@@ -614,6 +652,34 @@ const App = struct {
         if (self.state.isTrash()) return;
         if (item.kind == .directory) {
             self.navigateTo(loc.Location.local(item.path), true);
+        } else if (item.kind == .sym_link) {
+            if (item.broken_link) {
+                self.state.notify(self.nowMs(), "符号链接目标不存在");
+                const p = Files.Text.init(item.path) catch return;
+                self.worker.submitBrowse(.{
+                    .id = self.nextId(),
+                    .generation = self.listing_generation,
+                    .task = .{ .stat = p },
+                });
+            } else if (item.link_target_is_dir) {
+                self.navigateTo(loc.Location.local(item.path), true);
+            } else {
+                const p = Files.Text.init(item.path) catch return;
+                self.submitOpOrNotify(.{ .id = self.nextId(), .task = .{ .open = p } });
+            }
+        } else if (device_mod.isSpecial(item.kind)) {
+            if (item.kind == .block_device) {
+                if (self.state.volumes.findByDevice(item.path)) |vol| {
+                    self.navigateTo(loc.Location.local(vol.mount_point), true);
+                    return;
+                }
+            }
+            const p = Files.Text.init(item.path) catch return;
+            self.worker.submitBrowse(.{
+                .id = self.nextId(),
+                .generation = self.listing_generation,
+                .task = .{ .stat = p },
+            });
         } else {
             const p = Files.Text.init(item.path) catch return;
             self.submitOpOrNotify(.{ .id = self.nextId(), .task = .{ .open = p } });
@@ -622,6 +688,10 @@ const App = struct {
 
     fn pasteClipboard(self: *App) void {
         if (self.state.isTrash() or self.state.clipboard.paths.items.len == 0) return;
+        if (self.state.isReadOnlyVirtualFs()) {
+            self.state.notify(self.nowMs(), "内核虚拟文件系统不支持粘贴操作");
+            return;
+        }
         const sources = self.gpa.dupe(Files.Text, self.state.clipboard.paths.items) catch return;
         const transfer: worker_mod.BatchTransfer = .{
             .sources = sources,
@@ -640,13 +710,19 @@ const App = struct {
     }
 
     fn dropSelectionToFolder(self: *App, dest: Files.Text, is_copy: bool) void {
+        if (self.state.isReadOnlyVirtualFs() or device_mod.detectVirtualFs(dest.slice()).isReadOnlyKernelFs()) {
+            self.state.notify(self.nowMs(), "内核虚拟文件系统不支持此修改操作");
+            return;
+        }
         const indices = self.state.selection.ordered(self.gpa, self.state.entries.visible.items) catch return;
         defer self.gpa.free(indices);
         if (indices.len == 0) return;
 
         var list: std.ArrayList(Files.Text) = .empty;
         for (indices) |idx| {
-            const path = self.state.entries.items.items[idx].path;
+            const entry = self.state.entries.items.items[idx];
+            if (device_mod.isSpecial(entry.kind)) continue;
+            const path = entry.path;
             if (std.mem.eql(u8, path, dest.slice())) continue;
             const t = Files.Text.init(path) catch continue;
             list.append(self.gpa, t) catch break;
@@ -666,18 +742,25 @@ const App = struct {
     }
 
     fn enqueueSelectedPaths(self: *App, comptime kind: enum { trash_batch, delete_permanent_batch, duplicate_batch }) void {
+        if (self.state.isReadOnlyVirtualFs()) {
+            self.state.notify(self.nowMs(), "内核虚拟文件系统不支持此修改操作");
+            return;
+        }
         const indices = self.state.selection.ordered(self.gpa, self.state.entries.visible.items) catch return;
         defer self.gpa.free(indices);
         if (indices.len == 0) return;
 
         var list: std.ArrayList(Files.Text) = .empty;
         for (indices) |idx| {
-            const t = Files.Text.init(self.state.entries.items.items[idx].path) catch continue;
+            const entry = self.state.entries.items.items[idx];
+            if (device_mod.isSpecial(entry.kind)) continue;
+            const t = Files.Text.init(entry.path) catch continue;
             list.append(self.gpa, t) catch break;
         }
         const paths = list.toOwnedSlice(self.gpa) catch return;
         if (paths.len == 0) {
             self.gpa.free(paths);
+            self.state.notify(self.nowMs(), "不支持对设备或特殊文件执行此操作");
             return;
         }
         const task: worker_mod.Task = switch (kind) {
@@ -750,6 +833,7 @@ const App = struct {
         const limit = @min(self.state.entries.visible.items.len, 64);
         for (self.state.entries.visible.items[0..limit]) |idx| {
             const entry = &self.state.entries.items.items[idx];
+            if (device_mod.isSpecial(entry.kind)) continue;
             _ = self.icon_service.get(layout.iconKey(entry, logical, scale));
         }
     }

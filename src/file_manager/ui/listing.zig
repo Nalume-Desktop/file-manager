@@ -6,6 +6,7 @@ const Files = @import("file_operations");
 const Theme = @import("nalume_ui").theme;
 const Components = @import("nalume_ui").components;
 const browser = @import("../model/state.zig");
+const device_mod = @import("../fs/device.zig");
 const layout = @import("layout.zig");
 
 const C = &Theme.colors;
@@ -336,8 +337,9 @@ fn renderGrid(
             });
             {
                 defer tile.deinit();
-                const icon_alpha: f32 = if (is_cut) 0.45 else 1.0;
-                fileIcon(frame, item, @intFromFloat(layout.Metrics.grid_icon_size), icon_scale, 2000 + entry_index, true, 0, icon_alpha);
+                const icon_alpha: f32 = (if (is_cut) @as(f32, 0.45) else @as(f32, 1.0)) * (if (item.broken_link) @as(f32, 0.55) else @as(f32, 1.0));
+                const is_mount_point = item.kind == .directory and state.volumes.findByMountPoint(item.path) != null;
+                fileIcon(frame, item, @intFromFloat(layout.Metrics.grid_icon_size), icon_scale, 2000 + entry_index, true, 0, icon_alpha, is_mount_point);
 
                 var label_wrap = dvui.box(@src(), .{ .dir = .horizontal }, .{
                     .id_extra = 3000 + entry_index,
@@ -454,7 +456,8 @@ fn renderList(
         });
         {
             defer row.deinit();
-            const alpha: f32 = if (is_cut) 0.45 else 1.0;
+            const alpha: f32 = (if (is_cut) @as(f32, 0.45) else @as(f32, 1.0)) * (if (item.broken_link) @as(f32, 0.55) else @as(f32, 1.0));
+            const is_mount_point = item.kind == .directory and state.volumes.findByMountPoint(item.path) != null;
 
             // Column 1: Icon
             {
@@ -467,7 +470,7 @@ fn renderList(
                     .role = .none,
                 });
                 defer icon_cell.deinit();
-                fileIcon(frame, item, @intFromFloat(layout.Metrics.list_icon_size), icon_scale, 7000 + entry_index, true, 0.5, alpha);
+                fileIcon(frame, item, @intFromFloat(layout.Metrics.list_icon_size), icon_scale, 7000 + entry_index, true, 0.5, alpha, is_mount_point);
             }
 
             // Column 2: Name
@@ -482,9 +485,16 @@ fn renderList(
                 .color_text = .{ .color = (if (selected) C.accent else C.text).opacity(alpha) },
             });
 
-            // Column 3: Size
+            // Column 3: Size (or major, minor for Linux block/char device nodes)
             var sbuf: [32]u8 = undefined;
-            const size_str: []const u8 = if (item.kind == .directory) "—" else layout.formatSize(item.size, &sbuf);
+            const size_str: []const u8 = if (item.kind == .directory)
+                "—"
+            else if (device_mod.isDevice(item.kind))
+                if (item.has_dev_num) device_mod.formatDevNum(item.dev_major, item.dev_minor, &sbuf) else "—"
+            else if (device_mod.isSpecial(item.kind))
+                "—"
+            else
+                layout.formatSize(item.size, &sbuf);
             dvui.labelNoFmt(@src(), size_str, .{ .align_x = 1.0, .align_y = 0.5 }, .{
                 .id_extra = 9000 + entry_index,
                 .min_size_content = .{ .w = layout.ColumnLayout.size_w },
@@ -509,13 +519,15 @@ fn renderList(
             });
 
             // Column 5: Kind
-            dvui.labelNoFmt(@src(), browser.State.kindLabel(item.kind), .{ .align_x = 0, .align_y = 0.5 }, .{
+            const kind_text = if (item.broken_link) "断链" else browser.State.kindLabel(item.kind);
+            const kind_color = if (item.broken_link) dvui.Color{ .r = 220, .g = 38, .b = 38, .a = 255 } else C.muted;
+            dvui.labelNoFmt(@src(), kind_text, .{ .align_x = 0, .align_y = 0.5 }, .{
                 .id_extra = 11000 + entry_index,
                 .min_size_content = .{ .w = layout.ColumnLayout.kind_w },
                 .max_size_content = .width(layout.ColumnLayout.kind_w),
                 .gravity_y = 0.5,
                 .font = Theme.font(.caption),
-                .color_text = .{ .color = C.muted.opacity(alpha) },
+                .color_text = .{ .color = kind_color.opacity(alpha) },
             });
         }
 
@@ -662,7 +674,7 @@ fn renderTrashList(
                     .role = .none,
                 });
                 defer icon_cell.deinit();
-                fileIcon(frame, item, @intFromFloat(layout.Metrics.list_icon_size), icon_scale, 14000 + entry_index, true, 0.5, 1.0);
+                fileIcon(frame, item, @intFromFloat(layout.Metrics.list_icon_size), icon_scale, 14000 + entry_index, true, 0.5, 1.0, false);
             }
 
             dvui.labelNoFmt(@src(), item.name, .{ .ellipsize = true, .align_y = 0.5 }, .{
@@ -903,7 +915,7 @@ fn handleItemEvents(
                 }
                 state.last_click_ms = frame.now_ms;
                 state.last_click_index = entry_index;
-                if (!state.isTrash()) {
+                if (!state.isTrash() and !device_mod.isSpecial(item.kind)) {
                     state.drag.clear();
                     state.drag.kind = .pending_entries;
                     state.drag.start_x = mouse.p.x;
@@ -931,25 +943,35 @@ fn beginEntriesDrag(state: *browser.State) void {
     defer state.gpa.free(indices);
     if (indices.len == 0) return;
 
-    state.drag.kind = .entries;
-    state.drag.count = indices.len;
+    var draggable_count: usize = 0;
+    var single_name: []const u8 = "";
     state.drag.has_directory = false;
     state.drag.first_dir_path = .{};
     state.drag.copy_mode = false;
 
     for (indices) |idx| {
         const entry = state.entries.items.items[idx];
+        if (device_mod.isSpecial(entry.kind)) continue;
+        draggable_count += 1;
+        single_name = entry.name;
         if (entry.kind == .directory and !state.drag.has_directory) {
             state.drag.has_directory = true;
             state.drag.first_dir_path = Files.Text.init(entry.path) catch .{};
         }
     }
+    if (draggable_count == 0) {
+        state.drag.clear();
+        return;
+    }
 
-    if (indices.len == 1) {
-        state.drag.label = Files.Text.init(state.entries.items.items[indices[0]].name) catch .{};
+    state.drag.kind = .entries;
+    state.drag.count = draggable_count;
+
+    if (draggable_count == 1) {
+        state.drag.label = Files.Text.init(single_name) catch .{};
     } else {
         var buf: [64]u8 = undefined;
-        const msg = std.fmt.bufPrint(&buf, "{d} 个项目", .{indices.len}) catch "";
+        const msg = std.fmt.bufPrint(&buf, "{d} 个项目", .{draggable_count}) catch "";
         state.drag.label = Files.Text.init(msg) catch .{};
     }
 }
@@ -972,9 +994,9 @@ fn aspectFitRect(bounds: dvui.RectScale, width: u32, height: u32) dvui.RectScale
     };
 }
 
-fn fileIcon(frame: layout.Frame, item: *const browser.Entry, logical: u32, scale: u32, id: usize, center: bool, gravity_y: f32, alpha: f32) void {
+fn fileIcon(frame: layout.Frame, item: *const browser.Entry, logical: u32, scale: u32, id: usize, center: bool, gravity_y: f32, alpha: f32, is_mount_point: bool) void {
     const size_f: f32 = @floatFromInt(logical);
-    var slot = dvui.box(@src(), .{ .dir = .vertical }, .{
+    var slot = dvui.overlay(@src(), .{
         .id_extra = id,
         .min_size_content = .{ .w = size_f, .h = size_f },
         .max_size_content = .{ .w = size_f, .h = size_f },
@@ -985,6 +1007,11 @@ fn fileIcon(frame: layout.Frame, item: *const browser.Entry, logical: u32, scale
         .role = .none,
     });
     defer slot.deinit();
+
+    if (device_mod.isSpecial(item.kind)) {
+        renderSpecialFileBadge(item.kind, item.name, size_f, logical, id, alpha);
+        return;
+    }
 
     const key = layout.iconKey(item, logical, scale);
     if (frame.icons.get(key)) |image| {
@@ -999,10 +1026,7 @@ fn fileIcon(frame: layout.Frame, item: *const browser.Entry, logical: u32, scale
         }, dest, .{
             .colormod = .{ .r = 255, .g = 255, .b = 255, .a = @intFromFloat(@round(std.math.clamp(alpha, 0.0, 1.0) * 255.0)) },
         }) catch {};
-        return;
-    }
-
-    if (frame.icons.awaiting(key)) {
+    } else if (frame.icons.awaiting(key)) {
         var skel = dvui.box(@src(), .{}, .{
             .id_extra = id,
             .expand = .both,
@@ -1012,13 +1036,101 @@ fn fileIcon(frame: layout.Frame, item: *const browser.Entry, logical: u32, scale
             .role = .none,
         });
         skel.deinit();
-        return;
+    } else {
+        const glyph = if (item.kind == .directory) dvui.entypo.folder else dvui.entypo.document;
+        const glyph_color = (if (item.kind == .directory) C.accent else C.muted).opacity(alpha);
+        const glyph_size = @min(size_f, if (logical >= 32) @as(f32, 32) else @as(f32, 16));
+        dvui.icon(@src(), item.name, glyph, .{}, .{
+            .id_extra = id,
+            .min_size_content = .all(glyph_size),
+            .max_size_content = .all(glyph_size),
+            .gravity_x = 0.5,
+            .gravity_y = 0.5,
+            .padding = .{},
+            .margin = .{},
+            .color_text = .{ .color = glyph_color },
+            .role = .none,
+        });
     }
 
-    const glyph = if (item.kind == .directory) dvui.entypo.folder else dvui.entypo.document;
-    const glyph_color = (if (item.kind == .directory) C.accent else C.muted).opacity(alpha);
-    const glyph_size = @min(size_f, if (logical >= 32) @as(f32, 32) else @as(f32, 16));
-    dvui.icon(@src(), item.name, glyph, .{}, .{
+    if (item.broken_link) {
+        renderCornerBadge(logical, id, dvui.entypo.circle_with_cross, .{ .r = 220, .g = 38, .b = 38, .a = 255 }, alpha);
+    } else if (item.kind == .sym_link) {
+        renderCornerBadge(logical, id, dvui.entypo.forward, C.accent, alpha);
+    } else if (is_mount_point) {
+        renderCornerBadge(logical, id, dvui.entypo.drive, C.accent, alpha);
+    } else if (item.inaccessible) {
+        renderCornerBadge(logical, id, dvui.entypo.lock, .{ .r = 217, .g = 119, .b = 6, .a = 255 }, alpha);
+    }
+}
+
+fn renderCornerBadge(logical: u32, id: usize, glyph: []const u8, tint: dvui.Color, alpha: f32) void {
+    const is_large = logical >= 32;
+    const badge_size: f32 = if (is_large) 16.0 else 10.0;
+    const glyph_size: f32 = if (is_large) 10.0 else 6.0;
+    const corner_r: f32 = if (is_large) 5.0 else 3.0;
+
+    var badge = dvui.box(@src(), .{ .dir = .vertical }, .{
+        .id_extra = id + 50_000,
+        .min_size_content = .{ .w = badge_size, .h = badge_size },
+        .max_size_content = .{ .w = badge_size, .h = badge_size },
+        .gravity_x = 1.0,
+        .gravity_y = 1.0,
+        .padding = .{},
+        .margin = .{},
+        .background = true,
+        .color_fill = .{ .color = C.surface.opacity(0.95) },
+        .border = .all(1),
+        .color_border = .{ .color = tint.opacity(0.65 * alpha) },
+        .corners = .all(corner_r),
+        .role = .none,
+    });
+    defer badge.deinit();
+
+    dvui.icon(@src(), "badge", glyph, .{}, .{
+        .id_extra = id + 50_000,
+        .min_size_content = .all(glyph_size),
+        .max_size_content = .all(glyph_size),
+        .gravity_x = 0.5,
+        .gravity_y = 0.5,
+        .padding = .{},
+        .margin = .{},
+        .color_text = .{ .color = tint.opacity(alpha) },
+        .role = .none,
+    });
+}
+
+fn renderSpecialFileBadge(kind: std.Io.File.Kind, name: []const u8, size_f: f32, logical: u32, id: usize, alpha: f32) void {
+    const style: struct { glyph: []const u8, tint: dvui.Color } = switch (kind) {
+        .block_device => .{ .glyph = dvui.entypo.drive, .tint = C.accent },
+        .character_device => .{ .glyph = dvui.entypo.cog, .tint = .{ .r = 217, .g = 119, .b = 6, .a = 255 } },
+        .named_pipe => .{ .glyph = dvui.entypo.swap, .tint = .{ .r = 13, .g = 148, .b = 136, .a = 255 } },
+        .unix_domain_socket => .{ .glyph = dvui.entypo.link, .tint = .{ .r = 124, .g = 58, .b = 237, .a = 255 } },
+        else => .{ .glyph = dvui.entypo.document, .tint = C.muted },
+    };
+    const is_large = logical >= 32;
+    const badge_size = if (is_large) @min(size_f, 44.0) else size_f;
+    const glyph_size: f32 = if (is_large) 22.0 else 13.0;
+    const corner_r: f32 = if (is_large) 10.0 else 5.0;
+
+    var badge = dvui.box(@src(), .{ .dir = .vertical }, .{
+        .id_extra = id,
+        .min_size_content = .{ .w = badge_size, .h = badge_size },
+        .max_size_content = .{ .w = badge_size, .h = badge_size },
+        .gravity_x = 0.5,
+        .gravity_y = 0.5,
+        .padding = .{},
+        .margin = .{},
+        .background = true,
+        .color_fill = .{ .color = style.tint.opacity(0.14 * alpha) },
+        .border = .all(1),
+        .color_border = .{ .color = style.tint.opacity(0.32 * alpha) },
+        .corners = .all(corner_r),
+        .role = .none,
+    });
+    defer badge.deinit();
+
+    dvui.icon(@src(), name, style.glyph, .{}, .{
         .id_extra = id,
         .min_size_content = .all(glyph_size),
         .max_size_content = .all(glyph_size),
@@ -1026,7 +1138,7 @@ fn fileIcon(frame: layout.Frame, item: *const browser.Entry, logical: u32, scale
         .gravity_y = 0.5,
         .padding = .{},
         .margin = .{},
-        .color_text = .{ .color = glyph_color },
+        .color_text = .{ .color = style.tint.opacity(alpha) },
         .role = .none,
     });
 }
