@@ -156,6 +156,7 @@ pub const Dialog = struct {
 pub const AddressEdit = struct {
     active: bool = false,
     needs_focus: bool = false,
+    move_cursor_to_end: bool = false,
     buffer: [4096]u8 = @splat(0),
 
     pub fn begin(self: *AddressEdit, current: Location) void {
@@ -166,11 +167,13 @@ pub const AddressEdit = struct {
         @memcpy(self.buffer[0..n], formatted[0..n]);
         self.active = true;
         self.needs_focus = true;
+        self.move_cursor_to_end = true;
     }
 
     pub fn cancel(self: *AddressEdit) void {
         self.active = false;
         self.needs_focus = false;
+        self.move_cursor_to_end = false;
         @memset(&self.buffer, 0);
     }
 

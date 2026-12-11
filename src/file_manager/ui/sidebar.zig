@@ -261,7 +261,7 @@ fn renderTrashEntry(state: *browser.State, action: *?layout.Action) void {
             .id_extra = 84,
             .gravity_y = 0.5,
             .expand = .horizontal,
-            .font = Theme.font(.control).withWeight(if (selected) .bold else .normal),
+            .font = Theme.font(.control),
         });
         if (state.trash_count) |count| {
             if (count > 0) {
@@ -376,7 +376,7 @@ fn volumeRow(vol: vol_mod.Volume, selected: bool, id: usize) bool {
                 .id_extra = id,
                 .expand = .horizontal,
                 .gravity_y = 0.5,
-                .font = Theme.font(.caption).withWeight(if (selected) .bold else .normal),
+                .font = Theme.font(.caption),
                 .color_text = .{ .color = if (selected) C.accent else C.text },
                 .padding = .{},
                 .margin = .{},
@@ -466,7 +466,7 @@ fn bookmarkRow(bm: bm_mod.Bookmark, selected: bool, drag_hover: bool, id: usize,
             .id_extra = id,
             .expand = .horizontal,
             .gravity_y = 0.5,
-            .font = Theme.font(.control).withWeight(if (selected) .bold else .normal),
+            .font = Theme.font(.control),
             .color_text = .{ .color = if (selected) C.accent else C.text },
             .padding = .{},
             .margin = .{},

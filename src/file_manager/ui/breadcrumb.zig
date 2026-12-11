@@ -59,6 +59,15 @@ fn renderEditMode(state: *browser.State, action: *?layout.Action) void {
     const line_h = font.textHeight();
     const pad_y = @max(2.0, @floor((layout.Metrics.toolbar_height - 2.0 - line_h) / 2.0));
 
+    const just_focused = state.address_edit.needs_focus;
+    if (!just_focused and state.address_edit.move_cursor_to_end) {
+        state.address_edit.move_cursor_to_end = false;
+        const win = dvui.currentWindow();
+        const saved_mod = win.modifiers;
+        _ = win.addEventKey(.{ .code = .end, .action = .down, .mod = .none }) catch {};
+        win.modifiers = saved_mod;
+    }
+
     var entry_data: dvui.WidgetData = undefined;
     const res = Components.textEntry(@src(), .{
         .buffer = &state.address_edit.buffer,
@@ -81,10 +90,10 @@ fn renderEditMode(state: *browser.State, action: *?layout.Action) void {
         .tag = "fm-address-input",
     });
 
-    const just_focused = state.address_edit.needs_focus;
     if (just_focused) {
         dvui.focusWidget(entry_data.id, null, null);
         state.address_edit.needs_focus = false;
+        dvui.refresh(null, @src(), null);
     }
 
     if (res.enter_pressed) {
