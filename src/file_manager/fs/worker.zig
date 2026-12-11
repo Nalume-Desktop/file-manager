@@ -154,7 +154,7 @@ pub const Worker = struct {
     op_cond: std.Io.Condition = .init,
     stopping: bool = false,
 
-    pending_browse: ?Job = null,
+    browse_queue: std.ArrayList(Job) = .empty,
     op_queue: std.ArrayList(Job) = .empty,
     completions: std.ArrayList(Completion) = .empty,
 
@@ -225,7 +225,8 @@ pub const Worker = struct {
         if (self.browse_thread) |t| t.join();
         if (self.op_thread) |t| t.join();
 
-        if (self.pending_browse) |*job| job.task.deinit(self.gpa);
+        for (self.browse_queue.items) |*job| job.task.deinit(self.gpa);
+        self.browse_queue.deinit(self.gpa);
         for (self.op_queue.items) |*job| job.task.deinit(self.gpa);
         self.op_queue.deinit(self.gpa);
         for (self.completions.items) |*comp| comp.deinit(self.gpa);
@@ -240,11 +241,28 @@ pub const Worker = struct {
     }
 
     pub fn submitBrowse(self: *Worker, job: Job) void {
+        var owned_job = job;
         self.mutex.lockUncancelable(self.io);
-        if (self.pending_browse) |*old| old.task.deinit(self.gpa);
-        self.pending_browse = job;
+        defer self.mutex.unlock(self.io);
+
+        // Coalesce duplicate pending .scan or .list_trash jobs so rapid refreshes don't pile up,
+        // without clobbering a different browse kind (e.g. .scan followed by .list_trash or .stat).
+        const kind: Kind = @as(Kind, owned_job.task);
+        if (kind == .scan or kind == .list_trash) {
+            for (self.browse_queue.items) |*existing| {
+                if (@as(Kind, existing.task) == kind) {
+                    existing.task.deinit(self.gpa);
+                    existing.* = owned_job;
+                    self.browse_cond.signal(self.io);
+                    return;
+                }
+            }
+        }
+        self.browse_queue.append(self.gpa, owned_job) catch {
+            owned_job.task.deinit(self.gpa);
+            return;
+        };
         self.browse_cond.signal(self.io);
-        self.mutex.unlock(self.io);
     }
 
     pub fn submitOp(self: *Worker, job: Job) !void {
@@ -312,7 +330,7 @@ pub const Worker = struct {
     pub fn busy(self: *Worker) bool {
         if (!self.mutex.tryLock()) return true;
         defer self.mutex.unlock(self.io);
-        return self.browse_busy or self.op_busy or self.pending_browse != null or self.op_queue.items.len != 0;
+        return self.browse_busy or self.op_busy or self.browse_queue.items.len != 0 or self.op_queue.items.len != 0;
     }
 
     fn pushCompletion(self: *Worker, comp: Completion) void {
@@ -330,15 +348,14 @@ pub const Worker = struct {
     fn browseMain(self: *Worker) void {
         self.mutex.lockUncancelable(self.io);
         while (true) {
-            while (self.pending_browse == null and !self.stopping) {
+            while (self.browse_queue.items.len == 0 and !self.stopping) {
                 self.browse_cond.waitUncancelable(self.io, &self.mutex);
             }
             if (self.stopping) {
                 self.mutex.unlock(self.io);
                 return;
             }
-            var job = self.pending_browse.?;
-            self.pending_browse = null;
+            var job = self.browse_queue.orderedRemove(0);
             self.browse_busy = true;
             self.mutex.unlock(self.io);
 
@@ -509,15 +526,25 @@ pub const Worker = struct {
         var failed: usize = 0;
         var last_error: ?anyerror = null;
         var buf: [4096]u8 = undefined;
+        var name_buf: [512]u8 = undefined;
+        var copy_buf: [4096]u8 = undefined;
         for (sources, 0..) |src, idx| {
             if (self.cancel_requested.load(.acquire)) break;
             const base = std.fs.path.basename(src.slice());
             self.stepProgress(idx, base);
-            const dest_path = loc.joinPath(&buf, dest_dir, base) catch |err| {
+            const initial_dest = loc.joinPath(&buf, dest_dir, base) catch |err| {
                 failed += 1;
                 last_error = err;
                 continue;
             };
+            const dest_path = if (!is_move and self.pathExists(initial_dest))
+                self.uniqueCopyPath(dest_dir, base, &name_buf, &copy_buf) orelse {
+                    failed += 1;
+                    last_error = error.PathAlreadyExists;
+                    continue;
+                }
+            else
+                initial_dest;
             const dest = Text.init(dest_path) catch |err| {
                 failed += 1;
                 last_error = err;
@@ -630,26 +657,23 @@ pub const Worker = struct {
             const term = maybe_term orelse continue;
             if (term.len == 0) continue;
             var child = std.process.spawn(self.io, .{
-                .argv = &.{term},
+                .argv = &.{
+                    "/bin/sh",
+                    "-c",
+                    "command -v \"$1\" >/dev/null 2>&1 || exit 127; (setsid \"$1\" >/dev/null 2>&1 </dev/null &)",
+                    "_",
+                    term,
+                },
                 .cwd = .{ .dir = dir },
                 .stdin = .ignore,
                 .stdout = .ignore,
                 .stderr = .ignore,
             }) catch continue;
-            // Reap in a detached waiter or let child run; double-fork style is handled by spawn + wait?
-            // Wait on a short detached thread or simply don't leak zombie: spawn reaper thread if needed,
-            // or use Launch.Service? Let's spawn a tiny detached thread to wait() so no zombie!
-            const t = std.Thread.spawn(.{}, struct {
-                fn reap(c: std.process.Child, io: std.Io) void {
-                    var mutable = c;
-                    _ = mutable.wait(io) catch {};
-                }
-            }.reap, .{ child, self.io }) catch {
-                _ = child.wait(self.io) catch {};
-                return;
-            };
-            t.detach();
-            return;
+            const status = child.wait(self.io) catch continue;
+            switch (status) {
+                .exited => |code| if (code == 0) return,
+                else => {},
+            }
         }
         return error.TerminalUnavailable;
     }
@@ -690,6 +714,28 @@ pub const Worker = struct {
         }
     }
 
+    fn pathExists(self: *Worker, path: []const u8) bool {
+        return if (std.Io.Dir.cwd().statFile(self.io, path, .{ .follow_symlinks = false })) |_| true else |_| false;
+    }
+
+    fn uniqueCopyPath(self: *Worker, dest_dir: []const u8, base: []const u8, name_buf: *[512]u8, dest_buf: *[4096]u8) ?[]const u8 {
+        const dot = std.mem.lastIndexOfScalar(u8, base, '.');
+        const has_ext = dot != null and dot.? > 0 and dot.? + 1 < base.len;
+        const stem = if (has_ext) base[0..dot.?] else base;
+        const ext = if (has_ext) base[dot.?..] else "";
+
+        var n: usize = 1;
+        while (n <= 999) : (n += 1) {
+            const candidate_name = if (n == 1)
+                std.fmt.bufPrint(name_buf, "{s} (副本){s}", .{ stem, ext }) catch break
+            else
+                std.fmt.bufPrint(name_buf, "{s} (副本 {d}){s}", .{ stem, n, ext }) catch break;
+            const candidate_path = loc.joinPath(dest_buf, dest_dir, candidate_name) catch break;
+            if (!self.pathExists(candidate_path)) return candidate_path;
+        }
+        return null;
+    }
+
     fn runDuplicateBatch(self: *Worker, paths: []const Text) @FieldType(Payload, "batch_report") {
         self.beginProgress("正在创建副本", paths.len);
         defer self.endProgress();
@@ -705,27 +751,7 @@ pub const Worker = struct {
             const src_slice = src.slice();
             const parent = std.fs.path.dirname(src_slice) orelse "/";
             const base = std.fs.path.basename(src_slice);
-            const dot = std.mem.lastIndexOfScalar(u8, base, '.');
-            const has_ext = dot != null and dot.? > 0 and dot.? + 1 < base.len;
-            const stem = if (has_ext) base[0..dot.?] else base;
-            const ext = if (has_ext) base[dot.?..] else "";
-
-            var chosen: ?[]const u8 = null;
-            var n: usize = 1;
-            while (n <= 999) : (n += 1) {
-                const candidate_name = if (n == 1)
-                    std.fmt.bufPrint(&name_buf, "{s} (副本){s}", .{ stem, ext }) catch break
-                else
-                    std.fmt.bufPrint(&name_buf, "{s} (副本 {d}){s}", .{ stem, n, ext }) catch break;
-                const candidate_path = loc.joinPath(&dest_buf, parent, candidate_name) catch break;
-                if (std.Io.Dir.cwd().statFile(self.io, candidate_path, .{ .follow_symlinks = false })) |_| {
-                    continue;
-                } else |_| {
-                    chosen = candidate_path;
-                    break;
-                }
-            }
-            const dest_path = chosen orelse {
+            const dest_path = self.uniqueCopyPath(parent, base, &name_buf, &dest_buf) orelse {
                 failed += 1;
                 last_error = error.PathAlreadyExists;
                 continue;
@@ -813,12 +839,63 @@ test "Worker executes create_file, duplicate_batch, dir_stats, and delete_perman
     defer c2.deinit(gpa);
     try std.testing.expectEqual(@as(usize, 1), c2.payload.batch_report.succeeded);
 
-    // 3. Dir stats should report 2 files
-    worker.submitBrowse(.{
+    // 3. Copy into same directory auto-renames instead of failing with PathAlreadyExists
+    const copy_srcs = try gpa.alloc(Text, 1);
+    copy_srcs[0] = try Text.init(file_path);
+    try worker.submitOp(.{
         .id = 3,
+        .task = .{ .copy_batch = .{
+            .sources = copy_srcs,
+            .dest_dir = try Text.init(dir_path),
+            .cut = false,
+        } },
+    });
+    var c_copy = try waitForCompletion(worker, io);
+    defer c_copy.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 1), c_copy.payload.batch_report.succeeded);
+    try std.testing.expectEqual(@as(usize, 0), c_copy.payload.batch_report.failed);
+
+    // 4. Dir stats should report 3 files (original + 2 copies)
+    worker.submitBrowse(.{
+        .id = 4,
         .task = .{ .dir_stats = try Text.init(dir_path) },
     });
     var c3 = try waitForCompletion(worker, io);
     defer c3.deinit(gpa);
-    try std.testing.expectEqual(@as(usize, 2), c3.payload.dir_stats.file_count);
+    try std.testing.expectEqual(@as(usize, 3), c3.payload.dir_stats.file_count);
+}
+
+test "Worker browse queue does not drop scan when list_trash is submitted immediately after" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir_path);
+
+    const worker = try Worker.create(gpa, io, .{ .home = dir_path }, null, null);
+    defer worker.destroy();
+
+    worker.submitBrowse(.{
+        .id = 10,
+        .generation = 1,
+        .task = .{ .scan = .{ .path = try Text.init(dir_path), .sort = .name, .descending = false, .show_hidden = true } },
+    });
+    worker.submitBrowse(.{
+        .id = 11,
+        .generation = 1,
+        .task = .{ .list_trash = {} },
+    });
+
+    var saw_scan = false;
+    var saw_trash = false;
+    var i: usize = 0;
+    while (i < 2) : (i += 1) {
+        var c = try waitForCompletion(worker, io);
+        defer c.deinit(gpa);
+        if (c.kind == .scan) saw_scan = true;
+        if (c.kind == .list_trash) saw_trash = true;
+    }
+    try std.testing.expect(saw_scan);
+    try std.testing.expect(saw_trash);
 }

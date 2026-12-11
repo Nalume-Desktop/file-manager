@@ -35,6 +35,8 @@ pub fn render(state: *browser.State, action: *?layout.Action) void {
 
     if (state.search_open) {
         renderSearchBox(state);
+    } else {
+        state.search_widget_id = null;
     }
 
     if (iconToggleButton(210, "搜索", dvui.entypo.magnifying_glass, state.search_open)) {
@@ -111,6 +113,8 @@ fn renderSearchBox(state: *browser.State) void {
         .label = .{ .text = "搜索框" },
         .tag = "fm-search-input",
     });
+
+    state.search_widget_id = @backingInt(data.id);
 
     if (state.search_needs_focus) {
         dvui.focusWidget(data.id, null, null);

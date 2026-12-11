@@ -175,13 +175,25 @@ pub const DragState = struct {
 
 pub const MarqueeState = struct {
     active: bool = false,
+    additive: bool = false,
     start_x: f32 = 0,
     start_y: f32 = 0,
     cur_x: f32 = 0,
     cur_y: f32 = 0,
+    base_selected: std.ArrayList(usize) = .empty,
+
+    pub fn deinit(self: *MarqueeState, gpa: std.mem.Allocator) void {
+        self.base_selected.deinit(gpa);
+    }
 
     pub fn clear(self: *MarqueeState) void {
-        self.* = .{};
+        self.active = false;
+        self.additive = false;
+        self.start_x = 0;
+        self.start_y = 0;
+        self.cur_x = 0;
+        self.cur_y = 0;
+        self.base_selected.clearRetainingCapacity();
     }
 };
 
@@ -202,6 +214,7 @@ pub const State = struct {
     show_hidden: bool = false,
     search_open: bool = false,
     search_needs_focus: bool = false,
+    search_widget_id: ?u64 = null,
     search_buffer: [256]u8 = @splat(0),
     address_edit: AddressEdit = .{},
     clipboard: Clipboard = .{},
@@ -240,6 +253,7 @@ pub const State = struct {
         self.entries.deinit();
         self.selection.deinit();
         self.clipboard.deinit(self.gpa);
+        self.marquee.deinit(self.gpa);
         self.dialog.deinit(self.gpa);
     }
 

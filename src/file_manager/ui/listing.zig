@@ -33,6 +33,11 @@ pub fn render(state: *browser.State, frame: layout.Frame, action: *?layout.Actio
     const marquee_rect = activeMarqueeRect(state);
     if (marquee_rect != null) {
         state.selection.clear();
+        if (state.marquee.additive) {
+            for (state.marquee.base_selected.items) |idx| {
+                state.selection.toggle(idx);
+            }
+        }
     }
 
     switch (state.view_mode) {
@@ -79,16 +84,23 @@ pub fn render(state: *browser.State, frame: layout.Frame, action: *?layout.Actio
             return;
         }
         if (mouse.action == .press and mouse.button == .left) {
-            if (!ctrlHeld(mouse.mod) and !shiftHeld(mouse.mod)) {
+            const additive = ctrlHeld(mouse.mod);
+            state.marquee.base_selected.clearRetainingCapacity();
+            if (additive) {
+                for (state.entries.visible.items) |idx| {
+                    if (state.selection.isSelected(idx)) {
+                        state.marquee.base_selected.append(state.gpa, idx) catch {};
+                    }
+                }
+            } else if (!shiftHeld(mouse.mod)) {
                 state.selection.clear();
             }
-            state.marquee = .{
-                .active = true,
-                .start_x = mouse.p.x,
-                .start_y = mouse.p.y,
-                .cur_x = mouse.p.x,
-                .cur_y = mouse.p.y,
-            };
+            state.marquee.active = true;
+            state.marquee.additive = additive;
+            state.marquee.start_x = mouse.p.x;
+            state.marquee.start_y = mouse.p.y;
+            state.marquee.cur_x = mouse.p.x;
+            state.marquee.cur_y = mouse.p.y;
         }
     }
 

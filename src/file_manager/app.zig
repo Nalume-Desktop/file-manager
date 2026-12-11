@@ -321,7 +321,7 @@ const App = struct {
                         .move_batch => "已移动",
                         else => "已复制",
                     };
-                    self.notifyBatch(verb, rep.succeeded, rep.failed);
+                    self.notifyBatch(verb, rep.succeeded, rep.failed, rep.last_error);
                 }
                 self.requestScan();
                 self.vol_worker.requestRefresh();
@@ -329,7 +329,7 @@ const App = struct {
             .trash_batch => {
                 if (comp.payload == .batch_report) {
                     const rep = comp.payload.batch_report;
-                    self.notifyBatch("已移到回收站", rep.succeeded, rep.failed);
+                    self.notifyBatch("已移到回收站", rep.succeeded, rep.failed, rep.last_error);
                 }
                 self.requestScan();
                 self.requestTrashCount();
@@ -337,7 +337,7 @@ const App = struct {
             .restore_batch, .restore_all_trash => {
                 if (comp.payload == .batch_report) {
                     const rep = comp.payload.batch_report;
-                    self.notifyBatch("已还原", rep.succeeded, rep.failed);
+                    self.notifyBatch("已还原", rep.succeeded, rep.failed, rep.last_error);
                 }
                 self.requestScan();
                 self.requestTrashCount();
@@ -345,7 +345,7 @@ const App = struct {
             .delete_trash_batch, .delete_permanent_batch => {
                 if (comp.payload == .batch_report) {
                     const rep = comp.payload.batch_report;
-                    self.notifyBatch("已彻底删除", rep.succeeded, rep.failed);
+                    self.notifyBatch("已彻底删除", rep.succeeded, rep.failed, rep.last_error);
                 }
                 self.requestScan();
                 self.requestTrashCount();
@@ -374,7 +374,7 @@ const App = struct {
             },
             .open => |idx| self.openEntry(idx),
             .open_with => |ow| {
-                self.worker.submitOp(.{ .id = self.nextId(), .task = .{ .open_with = ow } }) catch {};
+                self.submitOpOrNotify(.{ .id = self.nextId(), .task = .{ .open_with = ow } });
             },
             .open_trash => self.navigateTo(loc.Location.trash(), true),
             .back => {
@@ -413,13 +413,13 @@ const App = struct {
                 self.persistPreferences();
             },
             .create_directory => |req| {
-                self.worker.submitOp(.{ .id = self.nextId(), .task = .{ .create_directory = req } }) catch {};
+                self.submitOpOrNotify(.{ .id = self.nextId(), .task = .{ .create_directory = req } });
             },
             .create_file => |req| {
-                self.worker.submitOp(.{ .id = self.nextId(), .task = .{ .create_file = req } }) catch {};
+                self.submitOpOrNotify(.{ .id = self.nextId(), .task = .{ .create_file = req } });
             },
             .rename => |req| {
-                self.worker.submitOp(.{ .id = self.nextId(), .task = .{ .rename = req } }) catch {};
+                self.submitOpOrNotify(.{ .id = self.nextId(), .task = .{ .rename = req } });
             },
             .trash_selected => self.enqueueSelectedPaths(.trash_batch),
             .delete_permanent_selected => self.enqueueSelectedPaths(.delete_permanent_batch),
@@ -427,10 +427,10 @@ const App = struct {
             .restore_selected => self.enqueueSelectedTrashIds(.restore_batch),
             .delete_trash_selected => self.enqueueSelectedTrashIds(.delete_trash_batch),
             .restore_all_trash => {
-                self.worker.submitOp(.{ .id = self.nextId(), .task = .{ .restore_all_trash = {} } }) catch {};
+                self.submitOpOrNotify(.{ .id = self.nextId(), .task = .{ .restore_all_trash = {} } });
             },
             .empty_trash => {
-                self.worker.submitOp(.{ .id = self.nextId(), .task = .{ .empty_trash = {} } }) catch {};
+                self.submitOpOrNotify(.{ .id = self.nextId(), .task = .{ .empty_trash = {} } });
             },
             .copy_selected => {
                 const count = self.state.stashSelection(false);
@@ -491,7 +491,7 @@ const App = struct {
             },
             .open_terminal => {
                 if (!self.state.isTrash()) {
-                    self.worker.submitOp(.{ .id = self.nextId(), .task = .{ .open_terminal = self.state.location.path } }) catch {};
+                    self.submitOpOrNotify(.{ .id = self.nextId(), .task = .{ .open_terminal = self.state.location.path } });
                 }
             },
             .copy_path => |idx| {
@@ -567,7 +567,7 @@ const App = struct {
             self.navigateTo(loc.Location.local(item.path), true);
         } else {
             const p = Files.Text.init(item.path) catch return;
-            self.worker.submitOp(.{ .id = self.nextId(), .task = .{ .open = p } }) catch {};
+            self.submitOpOrNotify(.{ .id = self.nextId(), .task = .{ .open = p } });
         }
     }
 
@@ -583,11 +583,11 @@ const App = struct {
             .{ .move_batch = transfer }
         else
             .{ .copy_batch = transfer };
-        self.worker.submitOp(.{
+        self.submitOpOrNotify(.{
             .id = self.nextId(),
             .clipboard_revision = self.state.clipboard.revision,
             .task = task,
-        }) catch {};
+        });
     }
 
     fn dropSelectionToFolder(self: *App, dest: Files.Text, is_copy: bool) void {
@@ -613,7 +613,7 @@ const App = struct {
             .cut = !is_copy,
         };
         const task: worker_mod.Task = if (is_copy) .{ .copy_batch = transfer } else .{ .move_batch = transfer };
-        self.worker.submitOp(.{ .id = self.nextId(), .task = task }) catch {};
+        self.submitOpOrNotify(.{ .id = self.nextId(), .task = task });
     }
 
     fn enqueueSelectedPaths(self: *App, comptime kind: enum { trash_batch, delete_permanent_batch, duplicate_batch }) void {
@@ -636,7 +636,7 @@ const App = struct {
             .delete_permanent_batch => .{ .delete_permanent_batch = .{ .paths = paths } },
             .duplicate_batch => .{ .duplicate_batch = .{ .paths = paths } },
         };
-        self.worker.submitOp(.{ .id = self.nextId(), .task = task }) catch {};
+        self.submitOpOrNotify(.{ .id = self.nextId(), .task = task });
     }
 
     fn enqueueSelectedTrashIds(self: *App, comptime kind: enum { restore_batch, delete_trash_batch }) void {
@@ -658,7 +658,7 @@ const App = struct {
             .restore_batch => .{ .restore_batch = .{ .paths = ids } },
             .delete_trash_batch => .{ .delete_trash_batch = .{ .paths = ids } },
         };
-        self.worker.submitOp(.{ .id = self.nextId(), .task = task }) catch {};
+        self.submitOpOrNotify(.{ .id = self.nextId(), .task = task });
     }
 
     fn requestScan(self: *App) void {
@@ -725,10 +725,16 @@ const App = struct {
         };
     }
 
-    fn notifyBatch(self: *App, verb: []const u8, succeeded: usize, failed: usize) void {
-        var buf: [96]u8 = undefined;
+    fn submitOpOrNotify(self: *App, job: worker_mod.Job) void {
+        self.worker.submitOp(job) catch |err| self.notifyError(err);
+    }
+
+    fn notifyBatch(self: *App, verb: []const u8, succeeded: usize, failed: usize, last_error: ?anyerror) void {
+        var buf: [160]u8 = undefined;
         const msg = if (failed == 0)
             std.fmt.bufPrint(&buf, "{s} {d} 项", .{ verb, succeeded }) catch ""
+        else if (last_error) |err|
+            std.fmt.bufPrint(&buf, "{s} {d} 项，失败 {d} 项 ({s})", .{ verb, succeeded, failed, @errorName(err) }) catch ""
         else
             std.fmt.bufPrint(&buf, "{s} {d} 项，失败 {d} 项", .{ verb, succeeded, failed }) catch "";
         self.state.notify(self.nowMs(), msg);

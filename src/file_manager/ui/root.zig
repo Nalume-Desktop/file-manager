@@ -374,7 +374,11 @@ fn renderProgressBar(frame: layout.Frame, action: *?layout.Action) void {
 
 fn keyboard(state: *browser.State, frame: layout.Frame, action: *?layout.Action) void {
     if (state.dialog.kind != .none or state.address_edit.active) return;
-    if (dvui.focusedWidgetId() != null and state.search_open) return;
+    if (dvui.focusedWidgetId()) |focused| {
+        if (state.search_widget_id) |sid| {
+            if (@backingInt(focused) == sid) return;
+        }
+    }
 
     for (dvui.events()) |*event| {
         if (event.handled) continue;
