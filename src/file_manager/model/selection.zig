@@ -80,20 +80,20 @@ pub const Selection = struct {
 
     /// Prune indices that are no longer present in `visible`.
     pub fn prune(self: *Selection, visible: []const usize) void {
-        var to_remove: [64]usize = undefined;
-        while (true) {
-            var n: usize = 0;
-            var it = self.set.keyIterator();
-            while (it.next()) |key| {
-                if (std.mem.indexOfScalar(usize, visible, key.*) == null) {
-                    to_remove[n] = key.*;
-                    n += 1;
-                    if (n == to_remove.len) break;
-                }
-            }
-            if (n == 0) break;
-            for (to_remove[0..n]) |idx| _ = self.set.remove(idx);
+        if (self.set.count() == 0) return;
+        if (visible.len == 0) {
+            self.clear();
+            return;
         }
+        var kept: std.AutoHashMapUnmanaged(usize, void) = .empty;
+        defer kept.deinit(self.allocator);
+        kept.ensureTotalCapacity(self.allocator, @intCast(@min(self.set.count(), visible.len))) catch {};
+        for (visible) |idx| {
+            if (self.set.contains(idx)) {
+                kept.put(self.allocator, idx, {}) catch return;
+            }
+        }
+        std.mem.swap(std.AutoHashMapUnmanaged(usize, void), &self.set, &kept);
         if (self.primary) |p| if (!self.set.contains(p)) {
             var it = self.set.keyIterator();
             self.primary = if (it.next()) |next| next.* else null;

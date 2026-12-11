@@ -20,6 +20,7 @@ const vol_worker_mod = @import("file_manager/fs/volume_worker.zig");
 const watcher_mod = @import("file_manager/fs/watcher.zig");
 const layout = @import("file_manager/ui/layout.zig");
 const breadcrumb = @import("file_manager/ui/breadcrumb.zig");
+const listing_ui = @import("file_manager/ui/listing.zig");
 const ui_root = @import("file_manager/ui/root.zig");
 
 test {
@@ -37,6 +38,7 @@ test {
     _ = watcher_mod;
     _ = layout;
     _ = breadcrumb;
+    _ = listing_ui;
 }
 
 const UiHarness = struct {
@@ -44,6 +46,7 @@ const UiHarness = struct {
     var icon_service: *icons.Service = undefined;
     var last_action: ?layout.Action = null;
     var op_progress: worker_mod.OpProgress = .{};
+    var listing_scroll: dvui.ScrollInfo = .{ .vertical = .auto, .horizontal = .none };
 
     fn frame() !dvui.App.Result {
         Theme.install(.{}, true);
@@ -52,6 +55,7 @@ const UiHarness = struct {
             .scale = 1,
             .now_ms = 1000,
             .op_progress = op_progress,
+            .listing_scroll = &listing_scroll,
         })) |act| {
             last_action = act;
         }
@@ -63,6 +67,7 @@ fn populateSampleState(gpa: std.mem.Allocator) !void {
     UiHarness.state = browser.State.init(gpa);
     UiHarness.last_action = null;
     UiHarness.op_progress = .{};
+    UiHarness.listing_scroll = .{ .vertical = .auto, .horizontal = .none };
     try UiHarness.state.home.set("/home/user");
     try UiHarness.state.location.set(loc.Location.local("/home/user/Documents"));
     try UiHarness.state.history.push(std.testing.allocator, loc.Location.local("/home/user/Documents"));
@@ -180,6 +185,11 @@ test "headless UI renders Trash banner and Trash list columns" {
         .deleted_at = try Files.Text.init("2026-12-09T23:00:00"),
     };
     UiHarness.state.applyTrashListing(&trash_listing);
+    const trash_items = UiHarness.state.entries.items.items;
+    try std.testing.expectEqual(@as(usize, 1), trash_items.len);
+    try std.testing.expectEqualStrings("/home/user/.local/share/Trash/files/old.txt", trash_items[0].path);
+    try std.testing.expectEqualStrings("/home/user/Documents/old.txt", trash_items[0].original_path);
+    try std.testing.expectEqualStrings("2026-12-09T23:00:00", trash_items[0].deleted_at);
 
     UiHarness.icon_service = try icons.Service.create(gpa, io, .{});
     defer UiHarness.icon_service.destroy();

@@ -54,6 +54,7 @@ pub const Action = union(enum) {
 
 pub const Frame = struct {
     icons: *icons.Service,
+    listing_scroll: *dvui.ScrollInfo,
     scale: u32,
     now_ms: u64,
     font_message: ?[]const u8 = null,
@@ -118,16 +119,61 @@ pub const TrashColumnLayout = struct {
 };
 
 pub fn iconKey(item: *const browser.Entry, logical: u32, scale: u32) icons.Key {
+    if (item.icon.len > 0 or item.launcher) {
+        return .{
+            .path = icons.Text.init(item.path) catch .{},
+            .desktop_icon = icons.Text.init(item.icon) catch .{},
+            .desktop_launcher = item.launcher,
+            .kind = item.kind,
+            .logical_size = logical,
+            .scale = scale,
+        };
+    }
+    if (item.kind == .sym_link) {
+        return .{
+            .path = icons.Text.init(item.path) catch .{},
+            .kind = .sym_link,
+            .logical_size = logical,
+            .scale = scale,
+        };
+    }
+    if (item.kind == .directory) {
+        return .{
+            .path = icons.Text.init("/_dir") catch .{},
+            .kind = .directory,
+            .logical_size = logical,
+            .scale = scale,
+        };
+    }
+
+    var buf: [64]u8 = undefined;
+    const prefix = "/_file";
+    @memcpy(buf[0..prefix.len], prefix);
+    var len: usize = prefix.len;
+
+    const ext = effectiveExtension(item.name);
+    if (ext.len > 0 and len + ext.len <= buf.len) {
+        for (ext) |ch| {
+            buf[len] = std.ascii.toLower(ch);
+            len += 1;
+        }
+    }
     return .{
-        .path = icons.Text.init(item.path) catch .{},
-        .desktop_icon = icons.Text.init(item.icon) catch .{},
-        .desktop_launcher = item.launcher,
+        .path = icons.Text.init(buf[0..len]) catch .{},
         .kind = item.kind,
-        .modified = item.modified,
-        .size = item.size,
         .logical_size = logical,
         .scale = scale,
     };
+}
+
+fn effectiveExtension(name: []const u8) []const u8 {
+    const ext = std.fs.path.extension(name);
+    if (ext.len == 0) return "";
+    const stem = name[0 .. name.len - ext.len];
+    if (std.ascii.endsWithIgnoreCase(stem, ".tar")) {
+        return name[stem.len - 4 ..];
+    }
+    return ext;
 }
 
 pub fn iconLogical(view: browser.ViewMode) u32 {
@@ -220,4 +266,22 @@ test "ColumnLayout computes positive name width and formatPermissions formats mo
     var pbuf: [10]u8 = undefined;
     try std.testing.expectEqualStrings("rwxr-xr-x", formatPermissions(0o755, &pbuf));
     try std.testing.expectEqualStrings("rw-r--r--", formatPermissions(0o644, &pbuf));
+}
+
+test "iconKey canonicalizes directories and regular files by extension" {
+    const dir_a: browser.Entry = .{ .name = "Alpha", .path = "/tmp/Alpha", .kind = .directory, .modified = 10 };
+    const dir_b: browser.Entry = .{ .name = "Beta", .path = "/tmp/Beta", .kind = .directory, .modified = 20 };
+    try std.testing.expectEqualStrings(iconKey(&dir_a, 48, 1).path.slice(), iconKey(&dir_b, 48, 1).path.slice());
+
+    const png_a: browser.Entry = .{ .name = "photo.PNG", .path = "/tmp/photo.PNG", .kind = .file, .size = 100 };
+    const png_b: browser.Entry = .{ .name = "icon.png", .path = "/home/icon.png", .kind = .file, .size = 200 };
+    try std.testing.expectEqualStrings("/_file.png", iconKey(&png_a, 48, 1).path.slice());
+    try std.testing.expectEqualStrings(iconKey(&png_a, 48, 1).path.slice(), iconKey(&png_b, 48, 1).path.slice());
+
+    const tgz: browser.Entry = .{ .name = "archive.tar.gz", .path = "/tmp/archive.tar.gz", .kind = .file };
+    try std.testing.expectEqualStrings("/_file.tar.gz", iconKey(&tgz, 48, 1).path.slice());
+
+    const link_a: browser.Entry = .{ .name = "l1", .path = "/tmp/l1", .kind = .sym_link };
+    const link_b: browser.Entry = .{ .name = "l2", .path = "/tmp/l2", .kind = .sym_link };
+    try std.testing.expect(!std.mem.eql(u8, iconKey(&link_a, 48, 1).path.slice(), iconKey(&link_b, 48, 1).path.slice()));
 }

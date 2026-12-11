@@ -77,8 +77,10 @@ pub const EntryList = struct {
         for (listing.entries) |src| {
             self.items.appendAssumeCapacity(.{
                 .name = try alloc.dupe(u8, src.name.slice()),
-                .path = try alloc.dupe(u8, src.original_path.slice()),
+                .path = try alloc.dupe(u8, src.path.slice()),
                 .trash_id = try alloc.dupe(u8, src.id.slice()),
+                .original_path = try alloc.dupe(u8, src.original_path.slice()),
+                .deleted_at = try alloc.dupe(u8, src.deleted_at.slice()),
                 .kind = src.kind,
                 .size = src.size,
                 .modified = src.modified,

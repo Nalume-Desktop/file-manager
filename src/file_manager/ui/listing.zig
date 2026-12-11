@@ -40,12 +40,14 @@ pub fn render(state: *browser.State, frame: layout.Frame, action: *?layout.Actio
         }
     }
 
+    const has_mouse_event = hasAnyMouseEvent();
+
     switch (state.view_mode) {
-        .grid => renderGrid(state, frame, action, &item_hit_any, marquee_rect),
+        .grid => renderGrid(state, frame, action, &item_hit_any, marquee_rect, has_mouse_event),
         .list => if (state.isTrash())
-            renderTrashList(state, frame, action, &item_hit_any, marquee_rect)
+            renderTrashList(state, frame, action, &item_hit_any, marquee_rect, has_mouse_event)
         else
-            renderList(state, frame, action, &item_hit_any, marquee_rect),
+            renderList(state, frame, action, &item_hit_any, marquee_rect, has_mouse_event),
     }
 
     // Update live Ctrl modifier during drag.
@@ -167,21 +169,62 @@ fn renderEmptyState(state: *browser.State, container: *dvui.BoxWidget) void {
     }
 }
 
+const RowRange = struct { start: usize, end: usize };
+
+fn visibleRowRange(total_rows: usize, row_h: f32, scroll_y: f32, viewport_h: f32) RowRange {
+    if (total_rows == 0 or row_h <= 0) return .{ .start = 0, .end = 0 };
+    const overscan: usize = 2;
+    const clamped_y = @max(0.0, scroll_y);
+    const eff_h = if (viewport_h > 1.0) viewport_h else 900.0;
+    const raw_start: usize = @intFromFloat(@floor(clamped_y / row_h));
+    const raw_end: usize = @intFromFloat(@ceil((clamped_y + eff_h) / row_h));
+    const start = raw_start -| overscan;
+    const end = @min(total_rows, raw_end + overscan);
+    return .{ .start = @min(start, end), .end = end };
+}
+
+fn renderSpacer(id: usize, height: f32) void {
+    if (height <= 0.0) return;
+    var sp = dvui.box(@src(), .{}, .{
+        .id_extra = id,
+        .expand = .horizontal,
+        .min_size_content = .{ .h = height },
+        .max_size_content = .height(height),
+        .padding = .{},
+        .margin = .{},
+        .role = .none,
+    });
+    sp.deinit();
+}
+
+fn hasAnyMouseEvent() bool {
+    for (dvui.events()) |event| {
+        if (event.evt == .mouse) return true;
+    }
+    return false;
+}
+
 fn renderGrid(
     state: *browser.State,
     frame: layout.Frame,
     action: *?layout.Action,
     item_hit_any: *bool,
     marquee_rect: ?dvui.Rect.Physical,
+    has_mouse_event: bool,
 ) void {
     const avail_w = @max(
         layout.Metrics.tile_width + layout.Metrics.tile_gap,
         dvui.windowRect().w - layout.Metrics.sidebar_width - layout.Metrics.window_padding * 2 - layout.Metrics.card_gap - layout.Metrics.content_padding * 2 - 16,
     );
     const cell_w = layout.Metrics.tile_width + layout.Metrics.tile_gap;
-    state.grid_columns = @max(1, @as(usize, @intFromFloat(@floor(avail_w / cell_w))));
+    const cols = @max(1, @as(usize, @intFromFloat(@floor(avail_w / cell_w))));
+    state.grid_columns = cols;
 
-    var scroll = dvui.scrollArea(@src(), .{ .vertical = .auto, .horizontal = .none }, .{
+    var scroll = dvui.scrollArea(@src(), .{
+        .scroll_info = frame.listing_scroll,
+        .vertical = .auto,
+        .horizontal = .none,
+    }, .{
         .id_extra = 410,
         .expand = .both,
         .padding = .{},
@@ -190,72 +233,93 @@ fn renderGrid(
     });
     defer scroll.deinit();
 
-    var flex = dvui.flexbox(@src(), .{ .justify_content = .start }, .{
-        .id_extra = 411,
-        .expand = .horizontal,
-        .padding = .all(4),
-        .margin = .{},
-        .role = .none,
-    });
-    defer flex.deinit();
+    const visible = state.entries.visible.items;
+    const total_rows = (visible.len + cols - 1) / cols;
+    const row_h = layout.Metrics.tile_height + layout.Metrics.tile_gap;
+    const range = visibleRowRange(total_rows, row_h, frame.listing_scroll.viewport.y, frame.listing_scroll.viewport.h);
+    const icon_scale = @max(frame.scale, @as(u32, @intFromFloat(@ceil(std.math.clamp(dvui.windowNaturalScale(), 1.0, 8.0)))));
 
-    for (state.entries.visible.items, 0..) |entry_index, vis_idx| {
-        const item = &state.entries.items.items[entry_index];
-        const selected = state.selection.isSelected(entry_index);
-        const is_cut = state.clipboard.containsCutPath(item.path);
+    renderSpacer(412, @as(f32, @floatFromInt(range.start)) * row_h);
 
-        var tile_data: dvui.WidgetData = undefined;
-        const drop_hover = state.drag.kind == .entries and item.kind == .directory and !selected and !state.isTrash();
-
-        var tile = dvui.box(@src(), .{ .dir = .vertical }, .{
-            .id_extra = 1000 + entry_index,
-            .data_out = &tile_data,
-            .min_size_content = .{ .w = layout.Metrics.tile_width, .h = layout.Metrics.tile_height },
-            .max_size_content = .{ .w = layout.Metrics.tile_width, .h = layout.Metrics.tile_height },
-            .padding = .{ .x = 6, .y = 8, .w = 6, .h = 6 },
-            .margin = .all(layout.Metrics.tile_gap / 2.0),
-            .background = selected or drop_hover,
-            .color_fill = .{ .color = if (selected) C.selected else C.selected.opacity(0.35) },
-            .border = if (drop_hover) .all(1) else .{},
-            .color_border = .{ .color = C.accent },
-            .corners = .all(radii.control),
+    var row_idx = range.start;
+    while (row_idx < range.end) : (row_idx += 1) {
+        var row_box = dvui.box(@src(), .{ .dir = .horizontal }, .{
+            .id_extra = 415 + row_idx,
+            .expand = .horizontal,
+            .min_size_content = .{ .h = row_h },
+            .max_size_content = .height(row_h),
+            .padding = .{ .x = 4, .w = 4 },
+            .margin = .{},
             .role = .none,
         });
-        {
-            defer tile.deinit();
-            const icon_alpha: f32 = if (is_cut) 0.45 else 1.0;
-            fileIcon(frame, item, @intFromFloat(layout.Metrics.grid_icon_size), 2000 + entry_index, true, 0, icon_alpha);
+        defer row_box.deinit();
 
-            var label_wrap = dvui.box(@src(), .{ .dir = .horizontal }, .{
-                .id_extra = 3000 + entry_index,
-                .expand = .horizontal,
-                .margin = .{ .y = 6 },
-                .padding = .{},
+        const row_start = row_idx * cols;
+        const row_end = @min(visible.len, row_start + cols);
+        var vis_idx = row_start;
+        while (vis_idx < row_end) : (vis_idx += 1) {
+            const entry_index = visible[vis_idx];
+            const item = &state.entries.items.items[entry_index];
+            const selected = state.selection.isSelected(entry_index);
+            const is_cut = state.clipboard.containsCutPath(item.path);
+
+            var tile_data: dvui.WidgetData = undefined;
+            const drop_hover = state.drag.kind == .entries and item.kind == .directory and !selected and !state.isTrash();
+
+            var tile = dvui.box(@src(), .{ .dir = .vertical }, .{
+                .id_extra = 1000 + entry_index,
+                .data_out = &tile_data,
+                .min_size_content = .{ .w = layout.Metrics.tile_width, .h = layout.Metrics.tile_height },
+                .max_size_content = .{ .w = layout.Metrics.tile_width, .h = layout.Metrics.tile_height },
+                .padding = .{ .x = 6, .y = 8, .w = 6, .h = 6 },
+                .margin = .all(layout.Metrics.tile_gap / 2.0),
+                .background = selected or drop_hover,
+                .color_fill = .{ .color = if (selected) C.selected else C.selected.opacity(0.35) },
+                .border = if (drop_hover) .all(1) else .{},
+                .color_border = .{ .color = C.accent },
+                .corners = .all(radii.control),
                 .role = .none,
             });
-            defer label_wrap.deinit();
-            dvui.labelNoFmt(@src(), item.name, .{
-                .align_x = 0.5,
-                .align_y = 0,
-                .ellipsize = true,
-            }, .{
-                .id_extra = 4000 + entry_index,
-                .expand = .horizontal,
-                .padding = .{},
-                .margin = .{},
-                .font = Theme.font(.caption).withWeight(if (selected) .bold else .normal),
-                .color_text = .{ .color = (if (selected) C.accent else C.text).opacity(icon_alpha) },
-            });
-        }
+            {
+                defer tile.deinit();
+                const icon_alpha: f32 = if (is_cut) 0.45 else 1.0;
+                fileIcon(frame, item, @intFromFloat(layout.Metrics.grid_icon_size), icon_scale, 2000 + entry_index, true, 0, icon_alpha);
 
-        const item_rect = tile_data.borderRectScale().r;
-        if (marquee_rect) |mr| {
-            if (rectsIntersect(item_rect, mr)) {
-                state.selection.toggle(entry_index);
+                var label_wrap = dvui.box(@src(), .{ .dir = .horizontal }, .{
+                    .id_extra = 3000 + entry_index,
+                    .expand = .horizontal,
+                    .margin = .{ .y = 6 },
+                    .padding = .{},
+                    .role = .none,
+                });
+                defer label_wrap.deinit();
+                dvui.labelNoFmt(@src(), item.name, .{
+                    .align_x = 0.5,
+                    .align_y = 0,
+                    .ellipsize = true,
+                }, .{
+                    .id_extra = 4000 + entry_index,
+                    .expand = .horizontal,
+                    .padding = .{},
+                    .margin = .{},
+                    .font = Theme.font(.caption).withWeight(if (selected) .bold else .normal),
+                    .color_text = .{ .color = (if (selected) C.accent else C.text).opacity(icon_alpha) },
+                });
+            }
+
+            const item_rect = tile_data.borderRectScale().r;
+            if (marquee_rect) |mr| {
+                if (rectsIntersect(item_rect, mr)) {
+                    state.selection.toggle(entry_index);
+                }
+            }
+            if (has_mouse_event or state.drag.kind != .none) {
+                handleItemEvents(state, frame, action, entry_index, vis_idx, item, item_rect, item_hit_any);
             }
         }
-        handleItemEvents(state, frame, action, entry_index, vis_idx, item, item_rect, item_hit_any);
     }
+
+    renderSpacer(413, @as(f32, @floatFromInt(total_rows - range.end)) * row_h);
 }
 
 fn renderList(
@@ -264,6 +328,7 @@ fn renderList(
     action: *?layout.Action,
     item_hit_any: *bool,
     marquee_rect: ?dvui.Rect.Physical,
+    has_mouse_event: bool,
 ) void {
     state.grid_columns = 1;
     const avail_w = dvui.windowRect().w - layout.Metrics.sidebar_width - layout.Metrics.window_padding * 2 - layout.Metrics.card_gap - layout.Metrics.content_padding * 2;
@@ -271,7 +336,11 @@ fn renderList(
 
     renderListHeader(state, cols, action);
 
-    var scroll = dvui.scrollArea(@src(), .{ .vertical = .auto, .horizontal = .none }, .{
+    var scroll = dvui.scrollArea(@src(), .{
+        .scroll_info = frame.listing_scroll,
+        .vertical = .auto,
+        .horizontal = .none,
+    }, .{
         .id_extra = 450,
         .expand = .both,
         .padding = .{},
@@ -280,7 +349,16 @@ fn renderList(
     });
     defer scroll.deinit();
 
-    for (state.entries.visible.items, 0..) |entry_index, vis_idx| {
+    const visible = state.entries.visible.items;
+    const row_h = layout.Metrics.list_row_height + 1.0;
+    const range = visibleRowRange(visible.len, row_h, frame.listing_scroll.viewport.y, frame.listing_scroll.viewport.h);
+    const icon_scale = @max(frame.scale, @as(u32, @intFromFloat(@ceil(std.math.clamp(dvui.windowNaturalScale(), 1.0, 8.0)))));
+
+    renderSpacer(451, @as(f32, @floatFromInt(range.start)) * row_h);
+
+    var vis_idx = range.start;
+    while (vis_idx < range.end) : (vis_idx += 1) {
+        const entry_index = visible[vis_idx];
         const item = &state.entries.items.items[entry_index];
         const selected = state.selection.isSelected(entry_index);
         const is_cut = state.clipboard.containsCutPath(item.path);
@@ -317,7 +395,7 @@ fn renderList(
                     .role = .none,
                 });
                 defer icon_cell.deinit();
-                fileIcon(frame, item, @intFromFloat(layout.Metrics.list_icon_size), 7000 + entry_index, true, 0.5, alpha);
+                fileIcon(frame, item, @intFromFloat(layout.Metrics.list_icon_size), icon_scale, 7000 + entry_index, true, 0.5, alpha);
             }
 
             // Column 2: Name
@@ -375,8 +453,12 @@ fn renderList(
                 state.selection.toggle(entry_index);
             }
         }
-        handleItemEvents(state, frame, action, entry_index, vis_idx, item, item_rect, item_hit_any);
+        if (has_mouse_event or state.drag.kind != .none) {
+            handleItemEvents(state, frame, action, entry_index, vis_idx, item, item_rect, item_hit_any);
+        }
     }
+
+    renderSpacer(452, @as(f32, @floatFromInt(visible.len - range.end)) * row_h);
 }
 
 fn renderTrashList(
@@ -385,6 +467,7 @@ fn renderTrashList(
     action: *?layout.Action,
     item_hit_any: *bool,
     marquee_rect: ?dvui.Rect.Physical,
+    has_mouse_event: bool,
 ) void {
     state.grid_columns = 1;
     const avail_w = dvui.windowRect().w - layout.Metrics.sidebar_width - layout.Metrics.window_padding * 2 - layout.Metrics.card_gap - layout.Metrics.content_padding * 2;
@@ -435,7 +518,11 @@ fn renderTrashList(
         }
     }
 
-    var scroll = dvui.scrollArea(@src(), .{ .vertical = .auto, .horizontal = .none }, .{
+    var scroll = dvui.scrollArea(@src(), .{
+        .scroll_info = frame.listing_scroll,
+        .vertical = .auto,
+        .horizontal = .none,
+    }, .{
         .id_extra = 470,
         .expand = .both,
         .padding = .{},
@@ -444,7 +531,16 @@ fn renderTrashList(
     });
     defer scroll.deinit();
 
-    for (state.entries.visible.items, 0..) |entry_index, vis_idx| {
+    const visible = state.entries.visible.items;
+    const row_h = layout.Metrics.list_row_height + 1.0;
+    const range = visibleRowRange(visible.len, row_h, frame.listing_scroll.viewport.y, frame.listing_scroll.viewport.h);
+    const icon_scale = @max(frame.scale, @as(u32, @intFromFloat(@ceil(std.math.clamp(dvui.windowNaturalScale(), 1.0, 8.0)))));
+
+    renderSpacer(471, @as(f32, @floatFromInt(range.start)) * row_h);
+
+    var vis_idx = range.start;
+    while (vis_idx < range.end) : (vis_idx += 1) {
+        const entry_index = visible[vis_idx];
         const item = &state.entries.items.items[entry_index];
         const selected = state.selection.isSelected(entry_index);
 
@@ -475,7 +571,7 @@ fn renderTrashList(
                     .role = .none,
                 });
                 defer icon_cell.deinit();
-                fileIcon(frame, item, @intFromFloat(layout.Metrics.list_icon_size), 14000 + entry_index, true, 0.5, 1.0);
+                fileIcon(frame, item, @intFromFloat(layout.Metrics.list_icon_size), icon_scale, 14000 + entry_index, true, 0.5, 1.0);
             }
 
             dvui.labelNoFmt(@src(), item.name, .{ .ellipsize = true, .align_y = 0.5 }, .{
@@ -529,8 +625,12 @@ fn renderTrashList(
                 state.selection.toggle(entry_index);
             }
         }
-        handleItemEvents(state, frame, action, entry_index, vis_idx, item, item_rect, item_hit_any);
+        if (has_mouse_event or state.drag.kind != .none) {
+            handleItemEvents(state, frame, action, entry_index, vis_idx, item, item_rect, item_hit_any);
+        }
     }
+
+    renderSpacer(472, @as(f32, @floatFromInt(visible.len - range.end)) * row_h);
 }
 
 fn renderListHeader(state: *browser.State, cols: layout.ColumnLayout, action: *?layout.Action) void {
@@ -765,7 +865,7 @@ fn aspectFitRect(bounds: dvui.RectScale, width: u32, height: u32) dvui.RectScale
     };
 }
 
-fn fileIcon(frame: layout.Frame, item: *const browser.Entry, logical: u32, id: usize, center: bool, gravity_y: f32, alpha: f32) void {
+fn fileIcon(frame: layout.Frame, item: *const browser.Entry, logical: u32, scale: u32, id: usize, center: bool, gravity_y: f32, alpha: f32) void {
     const size_f: f32 = @floatFromInt(logical);
     var slot = dvui.box(@src(), .{ .dir = .vertical }, .{
         .id_extra = id,
@@ -779,8 +879,7 @@ fn fileIcon(frame: layout.Frame, item: *const browser.Entry, logical: u32, id: u
     });
     defer slot.deinit();
 
-    const win_scale: u32 = @intFromFloat(@ceil(std.math.clamp(dvui.windowNaturalScale(), 1.0, 8.0)));
-    const key = layout.iconKey(item, logical, @max(frame.scale, win_scale));
+    const key = layout.iconKey(item, logical, scale);
     if (frame.icons.get(key)) |image| {
         const dest = aspectFitRect(slot.data().contentRectScale(), image.width, image.height);
         dvui.renderImage(.{
@@ -831,4 +930,22 @@ fn ctrlHeld(mod: dvui.enums.Mod) bool {
 
 fn shiftHeld(mod: dvui.enums.Mod) bool {
     return mod.shift();
+}
+
+test "visibleRowRange clamps overscan window to total rows" {
+    const top = visibleRowRange(1000, 37.0, 0.0, 370.0);
+    try std.testing.expectEqual(@as(usize, 0), top.start);
+    try std.testing.expectEqual(@as(usize, 12), top.end);
+
+    const mid = visibleRowRange(1000, 37.0, 3700.0, 370.0);
+    try std.testing.expectEqual(@as(usize, 98), mid.start);
+    try std.testing.expectEqual(@as(usize, 112), mid.end);
+
+    const bottom = visibleRowRange(10, 37.0, 300.0, 370.0);
+    try std.testing.expectEqual(@as(usize, 6), bottom.start);
+    try std.testing.expectEqual(@as(usize, 10), bottom.end);
+
+    const empty = visibleRowRange(0, 37.0, 0.0, 370.0);
+    try std.testing.expectEqual(@as(usize, 0), empty.start);
+    try std.testing.expectEqual(@as(usize, 0), empty.end);
 }

@@ -61,6 +61,9 @@ const App = struct {
     appearance_path: ?[]u8 = null,
     config_dir: ?[]u8 = null,
     appearance: Appearance = .{},
+    listing_scroll: dvui.ScrollInfo = .{ .vertical = .auto, .horizontal = .none },
+    watcher_dirty_since: ?u64 = null,
+    last_volume_refresh_ms: u64 = 0,
     state: browser.State,
     listing_generation: u64 = 0,
     next_id: u64 = 1,
@@ -188,7 +191,8 @@ const App = struct {
     fn loop(self: *App) !void {
         while (!self.quit and self.view.isOpen()) {
             const busy = self.icon_service.busy() or self.fonts.busy() or self.state.loading or self.worker.busy();
-            const timeout = @min(if (busy) @as(i32, 16) else 120, self.view.nextRenderTimeoutMs());
+            const base_timeout: i32 = if (busy) 16 else if (self.watcher_dirty_since != null) 40 else 120;
+            const timeout = @min(base_timeout, self.view.nextRenderTimeoutMs());
             try self.manager.dispatchWithTimeout(timeout);
             if (!self.view.isOpen()) break;
 
@@ -202,9 +206,22 @@ const App = struct {
 
             if (self.watcher) |w| {
                 if (w.takeDirty() and !self.state.isTrash()) {
-                    self.requestScan();
-                    self.vol_worker.requestRefresh();
-                    self.view.requestRedraw();
+                    const now = self.nowMs();
+                    if (self.watcher_dirty_since == null) self.watcher_dirty_since = now;
+                }
+            }
+            if (self.watcher_dirty_since) |since| {
+                const now = self.nowMs();
+                if (now >= since + 120) {
+                    self.watcher_dirty_since = null;
+                    if (!self.state.isTrash()) {
+                        self.requestScan();
+                        if (now >= self.last_volume_refresh_ms + 3000) {
+                            self.last_volume_refresh_ms = now;
+                            self.vol_worker.requestRefresh();
+                        }
+                        self.view.requestRedraw();
+                    }
                 }
             }
 
@@ -227,6 +244,7 @@ const App = struct {
 
         const action = ui_root.render(&self.state, .{
             .icons = self.icon_service,
+            .listing_scroll = &self.listing_scroll,
             .scale = iconScale(self.view.scale()),
             .now_ms = now,
             .font_message = self.fonts.status(),
@@ -394,6 +412,7 @@ const App = struct {
             },
             .set_view_mode => |mode| {
                 self.state.view_mode = mode;
+                self.listing_scroll.viewport.y = 0;
                 self.persistPreferences();
                 self.warmIcons();
             },
@@ -535,6 +554,8 @@ const App = struct {
         self.state.tabs.syncActive(self.gpa, &self.state.location, &self.state.history);
         self.state.selection.clear();
         self.state.menu.kind = .none;
+        self.listing_scroll.viewport.y = 0;
+        self.watcher_dirty_since = null;
         self.updateWatcher();
         self.requestScan();
     }
@@ -545,6 +566,8 @@ const App = struct {
         self.state.history.copyFrom(self.gpa, &tab.history) catch {};
         self.state.selection.clear();
         self.state.menu.kind = .none;
+        self.listing_scroll.viewport.y = 0;
+        self.watcher_dirty_since = null;
         self.updateWatcher();
         self.requestScan();
     }

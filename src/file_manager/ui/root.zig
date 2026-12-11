@@ -18,7 +18,6 @@ const C = &Theme.colors;
 const radii = &Theme.radii;
 
 pub fn render(state: *browser.State, frame: layout.Frame) ?layout.Action {
-    state.reconcileVisibility();
     var action: ?layout.Action = null;
 
     {

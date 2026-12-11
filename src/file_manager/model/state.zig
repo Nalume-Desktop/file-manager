@@ -27,20 +27,24 @@ pub const ViewMode = enum { grid, list };
 
 pub const Clipboard = struct {
     paths: std.ArrayList(Text) = .empty,
+    cut_hashes: std.AutoHashMapUnmanaged(u64, void) = .empty,
     cut: bool = false,
     revision: u64 = 0,
 
     pub fn deinit(self: *Clipboard, gpa: std.mem.Allocator) void {
         self.paths.deinit(gpa);
+        self.cut_hashes.deinit(gpa);
     }
 
     pub fn clear(self: *Clipboard) void {
         self.paths.clearRetainingCapacity();
+        self.cut_hashes.clearRetainingCapacity();
         self.cut = false;
     }
 
     pub fn containsCutPath(self: *const Clipboard, path: []const u8) bool {
-        if (!self.cut) return false;
+        if (!self.cut or self.paths.items.len == 0) return false;
+        if (!self.cut_hashes.contains(std.hash.Wyhash.hash(0, path))) return false;
         for (self.paths.items) |item| {
             if (std.mem.eql(u8, item.slice(), path)) return true;
         }
@@ -321,8 +325,12 @@ pub const State = struct {
         self.clipboard.cut = cut;
         self.clipboard.revision = self.clipboard_revision;
         for (indices) |idx| {
-            const path = Text.init(self.entries.items.items[idx].path) catch continue;
+            const raw = self.entries.items.items[idx].path;
+            const path = Text.init(raw) catch continue;
             self.clipboard.paths.append(self.gpa, path) catch break;
+            if (cut) {
+                self.clipboard.cut_hashes.put(self.gpa, std.hash.Wyhash.hash(0, raw), {}) catch {};
+            }
         }
         return self.clipboard.paths.items.len;
     }
