@@ -1,15 +1,12 @@
 {
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    zig-overlay.url = "github:mitchellh/zig-overlay";
-    zig-overlay.inputs.nixpkgs.follows = "nixpkgs";
-    zls-overlay.url = "github:zigtools/zls";
-    zls-overlay.inputs.nixpkgs.follows = "nixpkgs";
+    nalume-dev.url = "github:Nalume-Desktop/nalume-dev";
+    nixpkgs.follows = "nalume-dev/nixpkgs";
   };
+
   outputs = {
+    nalume-dev,
     nixpkgs,
-    zig-overlay,
-    zls-overlay,
     ...
   }: let
     forAllSystems = nixpkgs.lib.genAttrs [
@@ -21,9 +18,14 @@
       system: let
         pkgs = nixpkgs.legacyPackages.${system};
       in {
-        default = pkgs.callPackage ./nix/devshell.nix {
-          zig = zig-overlay.packages.${system}."0.17.0";
-          zls = zls-overlay.packages.${system}.zls;
+        default = nalume-dev.lib.${system}.mkDevShell {
+          packages = with pkgs; [
+            dbus
+            systemd
+            lldb
+            perf
+            zon2nix
+          ];
         };
       }
     );
